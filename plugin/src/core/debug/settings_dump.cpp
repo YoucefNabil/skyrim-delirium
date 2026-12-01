@@ -48,10 +48,18 @@ namespace delirium
 		f("Deaths.fDeathPush", deathPush_);
 		f("Deaths.fDeathMaxSpeed", deathMaxSpeed_);
 		f("Deaths.fShotTime", dyingReact_);
-		f("Deaths.fDyingTime", dyingTime_);
-		b("Deaths.bDieAtOnce", dieAtOnce_);
 		f("Deaths.fCollapseAfterMin", collapseMin_);
 		f("Deaths.fCollapseAfterMax", collapseMax_);
+		f("Deaths.fAgonyChance", agonyChance_);
+		f("Deaths.fAgonyMin", agonyMin_);
+		f("Deaths.fAgonyMax", agonyMax_);
+		f("Deaths.fThroesChance", throesChance_);
+		f("Deaths.fSlumpChance", slumpChance_);
+		b("Wounds.bWounds", woundsOn_);
+		f("Wounds.fLegWound", legWound_);
+		f("Wounds.fGutWound", gutWound_);
+		f("Wounds.fMaxWound", maxWound_);
+		f("Wounds.fHealTime", healTime_);
 		f("Reactions.fHeavyOomph", heavyOomph_);
 		b("Arrows.bShotReaction", arrows_);
 		f("Arrows.fPush", arrowPush_);
@@ -120,6 +128,7 @@ namespace delirium
 		f("Down.fWritheTime", writheTime_);
 		f("Down.fWritheAdd", writheAdd_);
 		f("Down.fFoetalChance", foetalChance_);
+		f("Down.fClutchChance", clutchChance_);
 
 		std::vector<std::string> keys;
 		for (const auto& [k, r] : rules_) {

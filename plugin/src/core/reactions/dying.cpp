@@ -4,11 +4,11 @@
 // ("instant ragdoll") or first a canned death animation if her behaviour graph has one for the moment; once a ragdoll
 // it is pushed by the killing hit (stored on her process), else carries her movement, else gets a nudge forward.
 //
-// [Deaths] bDieAtOnce (the default): the killing blow kills now, with the instant ragdoll (no canned animation can fight
-// the pose). Delirium has her on her feet and plays the stumble; Skyrim's ragdoll is pinned to Delirium's pose (the
-// lead drive, body/drive.cpp, kept on: each step every body gets the velocity that lands it on Delirium's pose) until
-// she is down, then she dies in Delirium as she lies (update.cpp). Off: the old way, her death held back at 1 health
-// until she collapses (held_).
+// The killing blow kills now, with the instant ragdoll (no canned animation can fight the pose). Delirium has her on
+// her feet and plays the stumble; Skyrim's ragdoll is pinned to Delirium's pose (the lead drive, body/drive.cpp, kept
+// on: each step every body gets the velocity that lands it on Delirium's pose) until she is down, then she dies in
+// Delirium as she lies. How long that takes is the death's own: no timer, only StepPinned's guard for a corpse stuck
+// standing.
 #include "shared.h"
 
 namespace delirium
@@ -17,6 +17,11 @@ namespace delirium
 	{
 		constexpr std::array<int, 6> kUpperParts{ 8, 9, 10, 11, 13, 17 };  // spine1-3, neck, clavicles: where a killing blow lands
 		constexpr float              kHeldHealth = 150.0f;  // the killing blow on her feet: the shot task's "stays up, fights it" health
+		// dead on her feet but not going down: the balancer holds a corpse up. Upright and this slow for this long, or
+		// pinned this long at all (a guard, never a death's length), she is let go
+		constexpr float kStuckSpeed = 0.15f;  // m/s, her centre of mass
+		constexpr float kStuckTime = 2.0f;    // s
+		constexpr float kPinMax = 20.0f;      // s
 
 		// who is dead on her feet: read by Eligible and the hit code outside lock_
 		std::mutex              g_pinLock;
@@ -54,100 +59,12 @@ namespace delirium
 		return std::ranges::find(g_pinned, a_actor->GetFormID()) != g_pinned.end();
 	}
 
-	bool Engine::Dying(const RE::Actor* a_actor) const
+	bool Engine::OnKill(RE::Actor* a_actor, RE::Actor* a_attacker, float a_damage, bool a_sendEvent, bool)
 	{
-		return held_.contains(a_actor->GetFormID()) || DeadOnFeet(a_actor);
-	}
-
-	bool Engine::OnKill(RE::Actor* a_actor, RE::Actor* a_attacker, float a_damage, bool a_sendEvent, bool a_ragdollInstant)
-	{
-		if (!a_actor || a_actor == t_ourKill || dyingTime_ <= 0.0f || !ready_ || a_actor->IsPlayerRef()) {
+		if (!a_actor || a_actor == t_ourKill || !ready_ || a_actor->IsPlayerRef()) {
 			return false;
 		}
-		const auto id = a_actor->GetFormID();
-		if (dieAtOnce_) {
-			bool held;
-			{
-				std::scoped_lock l(lock_);
-				held = held_.contains(id);  // held the old way before the setting changed: ends the old way
-			}
-			if (!held) {
-				return DieOnFeet(a_actor, a_attacker, a_damage, a_sendEvent);  // kills outside lock_, as KillNow does
-			}
-		}
-		std::scoped_lock l(lock_);
-		const auto it = held_.find(id);
-		if (it == held_.end()) {
-			// people on their feet only: one already in a ragdoll (knocked down, paralysed) dies as she lies
-			if (!Eligible(a_actor, "killing blow", false)) {
-				return false;
-			}
-			if (a_actor->IsInRagdollState() || a_actor->IsInKillMove()) {
-				logger::info("{:08X}: killing blow in a ragdoll or killmove: dies at once", id);
-				return false;
-			}
-		}
-		// she lives on at 1 health (blows during it hit the hold, not her life)
-		auto*       av = a_actor->AsActorValueOwner();
-		const float hp = av->GetActorValue(RE::ActorValue::kHealth);
-		if (hp < 1.0f) {
-			av->RestoreActorValue(RE::ActorValue::kHealth, 1.0f - hp);
-		}
-		if (it != held_.end()) {
-			if (a_attacker) {
-				it->second.attacker = a_attacker->GetHandle();
-			}
-			return true;
-		}
-		held_[id] = Held{ a_actor->GetHandle(), a_attacker ? a_attacker->GetHandle() : RE::ActorHandle{}, a_damage, a_sendEvent, a_ragdollInstant,
-			std::chrono::steady_clock::now() };
-		g_held = static_cast<int>(held_.size());
-		logger::info("{:08X}: killing blow ({:.0f} damage, health {:.0f} of {:.0f}, by {:08X}{}): dying on her feet, up to {:.1f} s", id, a_damage, hp,
-			av->GetPermanentActorValue(RE::ActorValue::kHealth), a_attacker ? a_attacker->GetFormID() : 0, a_ragdollInstant ? ", instant ragdoll" : "",
-			dyingTime_);
-		g_tasks->AddTask([h = a_actor->GetHandle()]() {
-			if (auto t = h.get()) {
-				Engine::Get().DyingOnFeet(t.get());
-			}
-		});
-		return true;
-	}
-
-	void Engine::DyingOnFeet(RE::Actor* a_actor)
-	{
-		std::scoped_lock l(lock_);
-		const auto it = held_.find(a_actor->GetFormID());
-		if (it == held_.end() || a_actor->IsDead()) {
-			return;
-		}
-		Active* act = nullptr;
-		for (auto& p : active_) {
-			if (p->actor.get().get() == a_actor) {
-				act = p.get();
-			}
-		}
-		if (!act) {
-			if (!Activate(a_actor, false)) {
-				logger::info("{:08X}: dying on her feet: Delirium can't take her, dies now", a_actor->GetFormID());
-				it->second.at -= std::chrono::seconds(60);
-				return;
-			}
-			act = active_.back().get();
-		}
-		// her hit's own reaction already plays it (React, wounded at the dying health), or she is down already
-		if (act->heldDeath || act->knockQueued || act->death) {
-			act->heldDeath = true;
-			return;
-		}
-		if (act->flying > 0) {
-			act->heldDeath = true;
-			logger::info("{:08X}: dying on her feet: thrown, the throw plays on, she dies once down", a_actor->GetFormID());
-			return;
-		}
-		act->heldDeath = true;
-		// no reaction from a blow (a burn, a fall, the console): the killing blow as a wounded shot, from the killer
-		auto k = it->second.attacker.get();
-		StartShot(*act, a_actor, k.get());
+		return DieOnFeet(a_actor, a_attacker, a_damage, a_sendEvent);  // kills outside lock_
 	}
 
 	bool Engine::DieOnFeet(RE::Actor* a_actor, RE::Actor* a_attacker, float a_damage, bool a_sendEvent)
@@ -184,12 +101,13 @@ namespace delirium
 			}
 			if (pin) {
 				act->pinned = true;
-				act->pinUntil = act->age + dyingTime_;
+				act->pinAt = act->age;
+				act->pinStill = 0.0f;
 				act->pinId = id;
 				SetPinned(id, true);
 			}
 			logger::info("{:08X}: killing blow ({:.0f} damage, by {:08X}): dies now{}", id, a_damage, a_attacker ? a_attacker->GetFormID() : 0,
-				pin ? fmt::format(", on her feet in Delirium (Skyrim's ragdoll pinned to her, up to {:.1f} s)", dyingTime_) : std::string(", as she is"));
+				pin ? ", on her feet in Delirium (Skyrim's ragdoll pinned to her until she is down)" : ", as she is");
 		}
 		Kill(a_actor, a_attacker, a_damage, a_sendEvent, true);  // instant ragdoll: no canned death animation
 		if (!a_actor->IsDead()) {
@@ -238,19 +156,66 @@ namespace delirium
 			const float h = a_actor->GetAngleZ();
 			dir = { -std::sin(h), -std::cos(h), 0.0f };  // from the front
 		}
-		const float ln = std::sqrt(dir.x * dir.x + dir.y * dir.y);
-		const float d[3]{ dir.x / ln, dir.y / ln, 0.0f };
-		const int   part = kUpperParts[std::uniform_int_distribution<int>(0, 5)(g_rng)];
-		float       hp[3]{}, hq[4]{};
-		dl.nm_agent_get_part_transform(a.agent, part, hp, hq);
+		int        part = kUpperParts[std::uniform_int_distribution<int>(0, 5)(g_rng)];
+		float      hp[3]{}, hq[4]{};
+		bool       havePoint = false;
+		float      strikePush = 0.0f;
+		const bool meleeHit = [&] {
+			LastHit last;
+			if (RecentHit(a_actor->GetFormID(), 0.5f, last)) {
+				if (last.exact) {
+					const RE::NiPoint3 h = (last.at - a.origin) * kUnit;
+					hp[0] = h.x;
+					hp[1] = h.y;
+					hp[2] = h.z;
+					part = NearestPart(a, hp);
+					havePoint = true;
+				}
+				if (last.strike > 0.0f) {
+					dir = { last.strikeDir.x, last.strikeDir.y, last.strikeDir.z };
+					strikePush = last.strike;
+					return true;
+				}
+				if (last.dir.Length() > 1e-3f) {
+					dir = { last.dir.x, last.dir.y, last.dir.z };
+				}
+			}
+			RE::NiPoint3 at, vel;
+			if (!havePoint && RecentImpact(a_actor, 0.5f, at, vel) && vel.Length() > 1.0f) {
+				const RE::NiPoint3 h = (at - a.origin) * kUnit;
+				hp[0] = h.x;
+				hp[1] = h.y;
+				hp[2] = h.z;
+				part = NearestPart(a, hp);
+				havePoint = true;
+				dir = { vel.x, vel.y, vel.z };
+			}
+			return false;
+		}();
+		if (!havePoint) {
+			dl.nm_agent_get_part_transform(a.agent, part, hp, hq);
+		}
+		const float ln = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+		const float d[3]{ ln > 1e-4f ? dir.x / ln : 0.0f, ln > 1e-4f ? dir.y / ln : 1.0f, ln > 1e-4f ? dir.z / ln : 0.0f };
+		NoteHurt(a, part, hp);
+		PickDeathStyle(a, part);
 		std::string key;
-		const Rule* row = FindRule({ "stand.lethal" }, key);
-		const bool  collapse = !row || row->Has("collapse");
-		if (dl.nm_agent_task_shot(a.agent, a.world, nullptr, part, hp, d, row ? row->Value("shot", kHeldHealth) : kHeldHealth) < 0) {
+		const Rule* row = StyleRow(a, key);
+		if (!row) {
+			row = FindRule({ "stand.lethal" }, key);
+		}
+		const bool collapse = !row || row->Has("collapse");
+		if (dl.nm_agent_task_shot(a.agent, a.world, meleeHit ? "MELEE" : nullptr, part, hp, d, row ? row->Value("shot", kHeldHealth) : kHeldHealth) < 0) {
 			logger::error("  shot task: {}", LastError());
 		} else {
+			if (strikePush > 0.0f) {
+				const float want = (row ? row->Value("push", 1.0f) : 1.0f) * std::min(strikePush, meleeMaxPush_);
+				AddPush(a, hp, { d[0], d[1], d[2] }, want, pelvisShare_);
+			}
 			a.collapseAt = collapse ? a.age + Rand(collapseMin_, collapseMax_) : -1.0f;
-			logger::info("{:08X}: dying on her feet: shot task on part {}, collapsing in {:.1f} s", a_actor->GetFormID(), part, a.collapseAt - a.age);
+			logger::info("{:08X}: dying on her feet: shot task on {} ({}) [{}], collapsing in {:.1f} s", a_actor->GetFormID(),
+				rig_[static_cast<std::size_t>(part)].name, havePoint ? "exact hit" : "random upper", key, a.collapseAt - a.age);
+			StartDeathStyle(a, a_actor, { d[0], d[1], 0.0f });
 		}
 	}
 
@@ -262,72 +227,31 @@ namespace delirium
 		a.pinned = false;
 		SetPinned(a.pinId, false);
 		logger::info("{:08X}: dead on her feet no more ({}), {:.1f} s pinned: Delirium follows Skyrim's ragdoll", a.pinId, a_why,
-			a.age - (a.pinUntil - dyingTime_));
+			a.age - a.pinAt);
 	}
 
-	void Engine::CheckHeld(RE::Actor* a_actor)
+	void Engine::StepPinned(Active& a, bool a_down, float a_dt)
 	{
-		Held h;
-		{
-			std::scoped_lock l(lock_);
-			const auto it = held_.find(a_actor->GetFormID());
-			if (it == held_.end()) {
-				return;
-			}
-			const float t = std::chrono::duration<float>(std::chrono::steady_clock::now() - it->second.at).count();
-			Active*     act = nullptr;
-			for (auto& p : active_) {
-				if (p->actor.get().get() == a_actor) {
-					act = p.get();
-				}
-			}
-			const bool  down = act && act->knockQueued;
-			const bool  reacting = down && (act->writheAt >= 0.0f || act->writheUntil > act->age);  // writhing, convulsing, burning on the ground
-			const char* why = t >= dyingTime_ ? "her time is up" :
-			                  down && !reacting && t >= 1.5f ? "she is down" :
-			                  !act && t >= 0.5f      ? "Delirium let her go" :
-			                                           nullptr;
-			if (!why) {
-				return;
-			}
-			h = it->second;
-			held_.erase(it);
-			g_held = static_cast<int>(held_.size());
-			h.why = why;
-		}
-		g_tasks->AddTask([h]() { Engine::Get().KillNow(h, h.why); });
-	}
-
-	void Engine::KillHeld(const char* a_why)
-	{
-		std::vector<Held> all;
-		{
-			std::scoped_lock l(lock_);
-			for (auto& [id, h] : held_) {
-				all.push_back(h);
-			}
-			held_.clear();
-			g_held = 0;
-		}
-		for (const auto& h : all) {
-			KillNow(h, a_why);
-		}
-	}
-
-	void Engine::KillNow(const Held& a_held, const char* a_why)
-	{
-		auto t = a_held.actor.get();
-		if (!t || t->IsDead()) {
+		float cp[3]{}, cv[3]{};
+		dl.nm_agent_get_com(a.agent, cp, cv);
+		// her death style first: kneeling or crawling she stays pinned whatever the down check says, until it is over
+		const StyleStep style = StepDeathStyle(a, a_down);
+		const bool      holds = style == StyleStep::Holds;
+		// still while no collapse is pending: the collapse to come is what drops her, a stand before it is the shot's
+		const bool still = !holds && a.collapseAt < 0.0f && std::sqrt(cv[0] * cv[0] + cv[1] * cv[1] + cv[2] * cv[2]) < kStuckSpeed;
+		a.pinStill = still ? a.pinStill + a_dt : 0.0f;
+		const char* why = style == StyleStep::Down     ? "her death style is over" :
+		                  a_down && !holds             ? "she is down" :
+		                  a.pinStill >= kStuckTime     ? "stuck standing" :
+		                  a.age - a.pinAt >= kPinMax   ? "pinned too long" :
+		                                                 nullptr;
+		if (!why) {
 			return;
 		}
-		auto att = a_held.attacker.get();
-		{
-			std::scoped_lock l(lock_);
-			heldDied_.insert(t->GetFormID());
+		Unpin(a, why);
+		if (a.death) {
+			StartDying(a, { cv[0], cv[1], 0.0f }, true);
 		}
-		const float s = std::chrono::duration<float>(std::chrono::steady_clock::now() - a_held.at).count();
-		Kill(t.get(), att.get(), a_held.damage, a_held.send, a_held.instant);
-		logger::info("{:08X}: dies now ({}), {:.1f} s after the killing blow{}", t->GetFormID(), a_why, s, t->IsDead() ? "" : " (still alive?)");
 	}
 
 	void Engine::StartDying(Active& a, const V3& a_moving, bool a_held)
@@ -366,15 +290,27 @@ namespace delirium
 			                          fmt::format("shot:{}, push, catch:{}, writhe:{}", dyingHealth_, dyingCatch_, dyingWrithe_));
 		}
 		const auto chance = [&](std::string_view n) { return rule.Has(n) ? rule.Value(n, 1.0f) : 0.0f; };
-		a.dieAmp = rule.Value("amp", -1.0f);
-		a.diePeriod = rule.Value("period", -1.0f);
 		logger::info("  dying row [{}: {}]", key, rule.text);
+		// her killer: she looks at them on the ground
+		if (auto self = a.actor.get()) {
+			if (auto killer = self->GetActorRuntimeData().myKiller; killer) {
+				a.by = killer;
+			}
+		}
 		if (a_held) {
-			// she already took the blow on her feet: no new shot or push, her reaction runs on into the fall, then limp
-			a.dyingAt = a.age - dyingReact_;
-			a.writhe = Rand(0.0f, 1.0f) < chance("writhe");
-			a.relaxAt = a.age + Rand(0.8f, 1.6f);
-			logger::info("  dying plan (after dying on her feet): {}limp after {:.1f} s", a.writhe ? "writhe, then " : "", a.relaxAt - a.age);
+			// stop any standing-death style behaviours (kneel, crawl, lean, headLook) so their external forces never leak
+			// into Skyrim's Havok ragdoll after unpin
+			for (const char* m : { "kneel", "learnedCrawl", "leanInDirection", "headLook" }) {
+				dl.nm_msg_begin(a.agent, m);
+				dl.nm_msg_set_bool(a.agent, "start", 0);
+				dl.nm_msg_send(a.agent, a.world);
+			}
+			// she already took the blow on her feet: no new shot or push, her reaction runs on into the fall, then limp.
+			// After Knees or Crawl she is already on the ground (and balance was stopped, so has_fallen may be false): start promptly
+			const bool        alreadyDown = a.feet.started && (a.feet.style == DeathStyle::Knees || a.feet.style == DeathStyle::Crawl);
+			const float       limpAt = a.age + (alreadyDown ? 0.15f : Rand(0.8f, 1.6f));
+			const std::string plan = PlanDying(a, rule, a.age, limpAt);
+			logger::info("  dying plan (after dying on her feet): {}limp after {:.1f} s at the latest", plan, a.ground.startAt - a.age);
 			return;
 		}
 		// the killing blow as a shot at no health: Delirium's own hit reaction (stagger, clutch, collapse). From the
@@ -417,7 +353,7 @@ namespace delirium
 				from = fmt::format("{}, where it went in", from);
 			}
 		}
-		a.dyingAt = a.age;
+		NoteHurt(a, part, hp);  // her hand goes there on the ground
 		const float push = deathPush_ * (rule.Has("push") ? rule.Value("push", 1.0f) : 0.0f);
 		if (push > 0.0f && (dir.x != 0.0f || dir.y != 0.0f)) {
 			float       comp[3]{}, comv[3]{};
@@ -455,9 +391,8 @@ namespace delirium
 			dl.nm_msg_send(a.agent, a.world);
 		}
 		// then: a weak writhe on the ground now and then, and limp after it
-		a.writhe = Rand(0.0f, 1.0f) < chance("writhe");
-		a.relaxAt = a.age + Rand(limpMin_, limpMax_);
-		logger::info("  dying plan: {}{}limp after {:.1f} s", catches ? "breaking the fall, " : "", a.writhe ? "writhe, then " : "", a.relaxAt - a.age);
+		const std::string plan = PlanDying(a, rule, a.age + dyingReact_, a.age + Rand(limpMin_, limpMax_));
+		logger::info("  dying plan: {}{}limp after {:.1f} s at the latest", catches ? "breaking the fall, " : "", plan, a.ground.startAt - a.age);
 	}
 
 }

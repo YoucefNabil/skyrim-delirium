@@ -170,6 +170,9 @@ namespace delirium
 			dl.nm_msg_begin(act->agent, a_takeover ? "catchFall" : "bodyBalance");
 			dl.nm_msg_set_bool(act->agent, "start", 1);
 			dl.nm_msg_send(act->agent, act->world);
+			if (!a_takeover) {
+				ApplyWounds(*act, a_actor);
+			}
 		}
 		act->takeover = a_takeover;
 		act->death = a_death;
@@ -628,11 +631,7 @@ namespace delirium
 		dl.nm_agent_get_com(a.agent, cp, cv);
 		logger::info("  Delirium's body now moves at {:.2f} {:.2f} {:.2f} m/s", cv[0], cv[1], cv[2]);
 		if (a.death) {
-			bool held = false;
-			if (auto self = a.actor.get()) {
-				held = heldDied_.erase(self->GetFormID()) > 0;
-			}
-			StartDying(a, { cv[0], cv[1], 0.0f }, held);
+			StartDying(a, { cv[0], cv[1], 0.0f });
 		} else if (a.takeover) {
 			Knocked(a, { cv[0], cv[1], cv[2] });
 		}

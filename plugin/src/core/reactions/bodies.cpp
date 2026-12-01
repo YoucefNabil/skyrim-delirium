@@ -64,7 +64,7 @@ namespace delirium
 			return false;
 		}
 		std::scoped_lock l(lock_);
-		return std::ranges::any_of(active_, [&](const auto& a) { return a->actor.get().get() == a_actor && !a->knockQueued && (!a->ragdolled || a->pinned); });
+		return std::ranges::any_of(active_, [&](const auto& a) { return a->actor.get().get() == a_actor && a->IsUpright(); });
 	}
 
 	bool Engine::Busy(const RE::NiPoint3& a_at, float a_within)
@@ -121,7 +121,7 @@ namespace delirium
 			if (a.actor.get().get() != a_actor) {
 				continue;
 			}
-			if (a.knockQueued || (a.ragdolled && !a.pinned)) {
+			if (a.IsDown()) {
 				caps.clear();  // she went down since
 			}
 			// into her physics frame (metres from her origin), and none deeper than kMostOverlap inside her as she is now

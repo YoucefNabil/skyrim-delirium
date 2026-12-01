@@ -22,7 +22,7 @@ namespace delirium
 				"stand.type.strength, then stand.strength, stand.type, stand: the most exact row wins.\n"
 				"Base: shot[:health] (Delirium's shot: 100+ stays up, under 100 hurt and falls), flinch (guard up, turned to the attacker), "
 				"step (balance, catch it), none (push only).\n"
-				"Layers: spin (the jolt twists the spine), headsnap[:x], push:x, collapse (lethal: goes down), burn[:s], shock[:s], chill[:s], throw[:m/s] (thrown as by an explosion).\n"
+				"Layers: spin (the jolt twists the spine), headsnap[:x], push:x, wound:x (leg/hips/gut wound multiplier, 0 none), collapse (lethal: goes down), burn[:s], shock[:s], chill[:s], throw[:m/s] (thrown as by an explosion).\n"
 				"Strength: light (a push under fFlinchBelow), heavy (oomph from fHeavyOomph), lethal (the killing blow). "
 				"Shouts: word1, word2, word3 (Fus, Fus Ro, Fus Ro Dah) in place of light / heavy." },
 			{ "element", "Elements: what every blow of an element adds",
@@ -34,12 +34,18 @@ namespace delirium
 			{ "downhit", "Hit while down",
 				"downhit.type, downhit. react (the NPC reacts on the ground; none: only moved), push:x, time:x (how long)." },
 			{ "down", "Once down: how the NPC lies",
-				"down.element, down. With no row: [Down] fFoetalChance (foetal, else 60% writhe, 40% roll).\n"
-				"Choices by weight: writhe, roll, foetal, still. Layers: amp:x, period:s (the writhe's size and s per cycle), shock, shiver." },
+				"down.element, down. With no row: [Down] fClutchChance (when hurt) and fFoetalChance (foetal, else 60% writhe, 40% roll).\n"
+				"Choices by weight: writhe, roll, foetal, still, clutch (hand on wound). Layers: amp:x, period:s (the writhe's size and s per cycle), shock, shiver." },
+			{ "death", "Dying standing: how the NPC goes down",
+				"death.site, then death: where the killing blow landed (head, chest, gut, legs). Choices by weight:\n"
+				"fight (fights it until the strength goes: stand.lethal's collapse), stagger (keeps stumbling on along the blow and drops), "
+				"knees (sinks to the knees, looks at the killer, topples), crawl (goes down and crawls away), flop (dead on the spot).\n"
+				"A style's own killing blow: stand.lethal.style (built in: stand.lethal.flop=shot:0, headsnap). death=fight: as before." },
 			{ "die", "Dying: as the NPC dies",
 				"die.held(.element) after dying standing, else die.element, die.type, die. With no row: from [Deaths].\n"
 				"shot[:health] (the dying shot; none: no shot), push[:x] (fDeathPush x), catch:chance (arms out to break the fall), "
-				"writhe:chance (a weak writhe before limp), amp:x, period:s. E.g. die.fire=shot:40, push, writhe:1, amp:1.6, period:1.5" },
+				"agony:chance (clutching the wound), writhe:chance (a weak writhe before limp), throes:chance (leg spasms), slump:chance (part-by-part release), "
+				"amp:x, period:s. E.g. die.fire=shot:40, push, writhe:1, amp:1.6, period:1.5" },
 		};
 
 		std::string_view First(std::string_view a_key) { return a_key.substr(0, a_key.find('.')); }
@@ -63,7 +69,12 @@ namespace delirium
 				{ "blast", "explosions" }, { "stagger", "staggers, no hit" }, { "knock", "knocked down by Skyrim" }, { "shout", "shouts" },
 				{ "bump", "run into" }, { "other", "anything else" }, { "frost", "frost" }, { "fire", "fire" }, { "shock", "shock" }, { "magic", "other magic" },
 				{ "light", "light" }, { "heavy", "heavy" }, { "lethal", "killing blow" }, { "far", "far (high fall)" }, { "held", "after dying standing" },
+				{ "head", "hit in the head" }, { "chest", "hit in the chest" }, { "gut", "hit in the gut" }, { "legs", "hit in the legs or hips" },
+				{ "fight", "fighting it" }, { "knees", "to the knees" }, { "crawl", "crawling away" }, { "flop", "flop" },
 				{ "word1", "1st word (Fus)" }, { "word2", "2nd word (Fus Ro)" }, { "word3", "3rd word (Fus Ro Dah)" } };
+			if (a_key == "stand.lethal.stagger") {
+				return "killing blow, staggering on";
+			}
 			if (a_key.find(".stagger.light") != std::string_view::npos) {
 				return "weak staggers, no hit";
 			}
@@ -129,6 +140,9 @@ namespace delirium
 				for (const char* b : kBands) {
 					out.push_back(p + "." + b);
 				}
+				for (const char* s : kDeathStyles) {
+					out.push_back(p + ".lethal." + s);
+				}
 				for (const char* t : kTypes) {
 					out.push_back(p + "." + t);
 					if (std::strcmp(t, "shout") == 0) {
@@ -152,6 +166,10 @@ namespace delirium
 				for (const auto& w : what) {
 					out.push_back("fly." + w);
 					out.push_back("fly." + w + ".far");
+				}
+			} else if (p == "death") {
+				for (const char* s : { "head", "chest", "gut", "legs" }) {
+					out.push_back(p + "." + s);
 				}
 			} else if (p == "downhit") {
 				for (const char* t : kTypes) {
@@ -306,6 +324,7 @@ namespace delirium
 					{ "headsnap", Value, "Head snap", "The head snaps back with the blow, x this", 0.0f, 3.0f, 1.0f },
 					{ "push", Value, "Push", "The push, x this", 0.0f, 3.0f, 1.0f },
 					{ "collapse", Flag, "Collapse", "Killing blow rows: the NPC stops fighting it and goes down" },
+					{ "wound", Value, "Wound", "Shot rows: a hit on a leg, the hips or the gut wounds this many times what [Wounds] says (0: none)", 0.0f, 3.0f, 1.0f },
 					burn, shock, chill, thrown,
 				};
 			}
@@ -323,6 +342,15 @@ namespace delirium
 					{ "tumble", Value, "Tumble", "The head-first tumble, x this", 0.0f, 3.0f, 1.0f },
 				};
 			}
+			if (a_phase == "death") {
+				return {
+					{ "fight", Weight, "Fight it", "Fights to stay up, stumbling, until the strength goes (stand.lethal's collapse)", 0.0f, 100.0f, 1.0f },
+					{ "stagger", Weight, "Stagger on", "Keeps stumbling on along the blow for a few steps, then drops", 0.0f, 100.0f, 1.0f },
+					{ "knees", Weight, "To the knees", "The knees go: kneels a moment looking at the killer, then topples", 0.0f, 100.0f, 1.0f },
+					{ "crawl", Weight, "Crawl away", "Goes down and crawls away from the killer, slower, until still", 0.0f, 100.0f, 1.0f },
+					{ "flop", Weight, "Flop", "Dead on the spot: every muscle lets go (stand.lethal.flop)", 0.0f, 100.0f, 1.0f },
+				};
+			}
 			if (a_phase == "downhit") {
 				return {
 					{ "react", Base, "Reacts", "The NPC reacts on the ground (curls, writhes) for a while" },
@@ -337,6 +365,7 @@ namespace delirium
 					{ "roll", Weight, "Roll", "Writhing and rolling over", 0.0f, 100.0f, 1.0f },
 					{ "foetal", Weight, "Curled up", "Curled up", 0.0f, 100.0f, 1.0f },
 					{ "still", Weight, "Still", "Lies still", 0.0f, 100.0f, 1.0f },
+					{ "clutch", Weight, "Clutch the wound", "A hand on the wound, looking at whoever did it, legs drawn up and pushing", 0.0f, 100.0f, 1.0f },
 					{ "amp", Value, "Writhe size", "How big the writhe is", 0.0f, 3.0f, std::numeric_limits<float>::quiet_NaN(), "from how hard" },
 					{ "period", Value, "Writhe speed", "s per writhe cycle (smaller is faster)", 0.1f, 3.0f, std::numeric_limits<float>::quiet_NaN(), "from how hard" },
 					{ "shock", Flag, "Convulses", "Convulsing (electrocuted)" },
@@ -350,7 +379,13 @@ namespace delirium
 					{ "", Base, "No shot", "No dying shot: the NPC goes straight to what follows" },
 					{ "push", Value, "Push", "Pushed away from the killer, x [Deaths] Death push", 0.0f, 4.0f, 1.0f },
 					{ "catch", Value, "Break the fall", "Chance the arms go out to break the fall", 0.0f, 1.0f, 1.0f },
+					{ "agony", Value, "Agony", "Chance the NPC lies clutching the wound first, looking at the killer", 0.0f, 1.0f,
+						std::numeric_limits<float>::quiet_NaN(), "[Deaths] Death agony chance" },
 					{ "writhe", Value, "Writhe first", "Chance of a weak writhe on the ground before the NPC goes limp", 0.0f, 1.0f, 1.0f },
+					{ "throes", Value, "Leg spasms", "Chance the legs kick and twitch as they give out", 0.0f, 1.0f,
+						std::numeric_limits<float>::quiet_NaN(), "[Deaths] Leg spasms chance" },
+					{ "slump", Value, "Slump", "Chance the corpse lets go part by part (body, arms, head) before limp", 0.0f, 1.0f,
+						std::numeric_limits<float>::quiet_NaN(), "[Deaths] Slump chance" },
 					{ "amp", Value, "Writhe size", "That writhe's size", 0.0f, 3.0f, std::numeric_limits<float>::quiet_NaN(), "the default" },
 					{ "period", Value, "Writhe speed", "That writhe's s per cycle", 0.1f, 3.0f, std::numeric_limits<float>::quiet_NaN(), "the default" },
 				};
@@ -362,7 +397,8 @@ namespace delirium
 		bool Number(const Word& a_w, float& a_v, bool& a_done)
 		{
 			using namespace ImGuiMCP;
-			const bool  chance = a_w.hi <= 1.0f && a_w.lo >= 0.0f && (std::string_view(a_w.name) == "catch" || std::string_view(a_w.name) == "writhe");
+			const bool  chance = a_w.hi <= 1.0f && a_w.lo >= 0.0f && (std::string_view(a_w.name) == "catch" || std::string_view(a_w.name) == "writhe" || std::string_view(a_w.name) == "agony" ||
+			                       std::string_view(a_w.name) == "throes" || std::string_view(a_w.name) == "slump");
 			const bool  given = !std::isnan(a_v);
 			float       shown = given ? a_v : !std::isnan(a_w.def) ? a_w.def : (a_w.lo + a_w.hi) * 0.5f;
 			std::string fmt;

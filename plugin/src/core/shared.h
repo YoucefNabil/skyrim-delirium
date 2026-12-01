@@ -154,7 +154,6 @@ namespace delirium
 		return true;
 	}
 	inline std::atomic<int> g_skip{ 0 };   // ragdolled NPCs left to Skyrim (skip_), same
-	inline std::atomic<int> g_held{ 0 };   // deaths held back (held_), same
 
 	constexpr std::array<const char*, 5> kHitNames{ "arrow", "frost spell", "fire spell", "shock spell", "spell" };
 

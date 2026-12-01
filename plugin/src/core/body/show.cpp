@@ -200,6 +200,7 @@ namespace delirium
 				auto* skin = g->GetGeometryRuntimeData().skinInstance.get();
 				if (skin && skin->skinData && skin->bones && skin->boneWorldTransforms) {
 					bool moved = false;
+					EnterCriticalSection(SkinLock(skin));
 					for (std::uint32_t i = 0; i < skin->skinData->bones; ++i) {
 						auto* b = skin->bones[i];
 						if (b && skin->boneWorldTransforms[i] == &b->world && a.drawnWorld.contains(b)) {
@@ -207,6 +208,7 @@ namespace delirium
 							moved = true;
 						}
 					}
+					LeaveCriticalSection(SkinLock(skin));
 					if (moved && std::ranges::find(p.skins, skin, [](const auto& s) { return s.get(); }) == p.skins.end()) {
 						p.skins.emplace_back(skin);
 					}
@@ -244,12 +246,14 @@ namespace delirium
 			if (!skin->skinData || !skin->bones || !skin->boneWorldTransforms) {
 				continue;
 			}
+			EnterCriticalSection(SkinLock(skin.get()));
 			for (std::uint32_t i = 0; i < skin->skinData->bones; ++i) {
 				auto* b = skin->bones[i];
 				if (const auto it = b ? p.bones.find(b) : p.bones.end(); it != p.bones.end() && skin->boneWorldTransforms[i] == &it->second.drawn) {
 					skin->boneWorldTransforms[i] = &b->world;
 				}
 			}
+			LeaveCriticalSection(SkinLock(skin.get()));
 		}
 		// trace: poses drawn, and held back a frame (a skin mid-build at Present)
 		logger::info("shown: {} poses drawn, {} held a frame", p.published, p.held);

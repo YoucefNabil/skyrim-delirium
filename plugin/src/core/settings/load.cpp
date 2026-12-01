@@ -210,6 +210,11 @@ namespace delirium
 			{ "stand.stagger.light", "flinch" },
 			{ "stand.blast.light", "flinch" },
 			{ "stand.lethal", "shot:150, spin, headsnap, collapse" },
+			{ "stand.lethal.flop", "shot:0, headsnap" },
+			{ "death", "fight:30, stagger:30, knees:20, crawl:20" },
+			{ "death.head", "flop:60, knees:20, fight:20" },
+			{ "death.legs", "knees:40, crawl:40, stagger:20" },
+			{ "death.gut", "knees:40, stagger:30, crawl:15, fight:15" },
 			{ "stand.shout.word1", "step" },
 			{ "stand.shout.word2", "step, push:2" },
 			{ "stand.shout.word3", "step, throw:9" },
@@ -222,8 +227,8 @@ namespace delirium
 			{ "fly.fire", "foetal:75, windmill:25, thrash" },
 			{ "downhit", "react, push:0.6" },
 			{ "downhit.melee", "react, push:0.6, time:0.8" },
-			{ "down.arrow", "writhe" },
-			{ "down.magic", "writhe" },
+			{ "down.arrow", "clutch:60, writhe:40" },
+			{ "down.magic", "clutch:40, writhe:60" },
 			{ "down.fire", "roll, amp:2.2, period:0.4" },
 			{ "down.shock", "writhe, amp:1.3, period:0.3, shock" },
 			{ "down.frost", "foetal, shiver" },
@@ -267,7 +272,8 @@ namespace delirium
 	std::vector<std::string> Engine::UnknownBehaviours(const Rule& a_rule)
 	{
 		static constexpr std::string_view kKnown[]{ "shot", "flinch", "step", "none", "spin", "headsnap", "collapse", "push", "burn", "shock", "chill", "catch",
-			"throw", "foetal", "windmill", "rollup", "highfall", "thrash", "tumble", "react", "time", "writhe", "roll", "still", "amp", "period", "shiver" };
+			"throw", "foetal", "windmill", "rollup", "highfall", "thrash", "tumble", "react", "time", "writhe", "roll", "still", "amp", "period", "shiver", "clutch", "agony", "throes", "slump", "wound",
+			"fight", "stagger", "knees", "crawl", "flop" };
 		std::vector<std::string> out;
 		for (const auto& [n, v] : a_rule.layers) {
 			if (std::find(std::begin(kKnown), std::end(kKnown), n) == std::end(kKnown)) {

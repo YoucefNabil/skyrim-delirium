@@ -65,6 +65,20 @@ namespace delirium
 		}
 	}
 
+	float Engine::GroundZ(const Active& a, const float* a_at) const
+	{
+		const float from[3]{ a_at[0], a_at[1], a_at[2] + 0.3f };
+		const float down[3]{ 0.0f, 0.0f, -1.0f };
+		float       dist = 0.0f, n[3]{};
+		if (dl.nm_world_raycast(a.world, from, down, 4.0f, &dist, n) > 0) {
+			return from[2] - dist;
+		}
+		float fl[3]{}, fr[3]{}, q[4]{};
+		dl.nm_agent_get_part_transform(a.agent, 3, fl, q);
+		dl.nm_agent_get_part_transform(a.agent, 6, fr, q);
+		return std::min(fl[2], fr[2]) - 0.05f;
+	}
+
 	void Engine::AfterRootMove(RE::Actor* a_actor)
 	{
 		std::scoped_lock l(lock_);
@@ -234,9 +248,6 @@ namespace delirium
 				ForgetSkip(a_actor);
 			}
 		}
-		if (g_held.load(std::memory_order_relaxed) != 0) {
-			CheckHeld(a_actor);
-		}
 		if (highFalls_ && ready_) {
 			WatchFall(a_actor);  // returns at once unless she is in the air (it skips NPCs Delirium has)
 		}
@@ -264,14 +275,13 @@ namespace delirium
 			if (a_actor->IsDead() && !a.death) {
 				a.death = true;
 				a.knockQueued = true;  // Skyrim's death ragdoll comes on by itself: no knock of ours
-				a.writheAt = a.writheUntil = -1.0f;
+				a.ground.Stop();
 				a.reelUntil = -1.0f;
 				a.burnUntil = a.shockUntil = a.chillUntil = -1.0f;
 				a.blend = 1.0f;
 				a.blendingOut = false;
 				a.settled = 0.0f;
-				const bool held = a.heldDeath || a.pinned || heldDied_.contains(a_actor->GetFormID());
-				heldDied_.erase(a_actor->GetFormID());
+				const bool held = a.heldDeath || a.pinned;
 				if (!held) {
 					dl.nm_msg_begin(a.agent, "stopAllBehaviours");
 					dl.nm_msg_send(a.agent, a.world);
@@ -419,81 +429,9 @@ namespace delirium
 					logger::info("{:08X}: coming down {:.1f} m/s after {:.2f} s in the air: catching the fall", a_actor->GetFormID(), -cv[2], a.age - a.flyAt);
 				}
 			}
-			// down: by what took her down, then still, and Skyrim gets her up. Burning: rolling, thrashing at the flames;
-			// shocked: convulsing, the current still in her; frozen: curled up, shivering; else writhing or curled up
-			if (a.writheAt >= 0.0f && a.age >= a.writheAt) {
-				a.writheAt = -1.0f;
-				const float o = a.writheOomph;
-				const int   el = a.writheElement;
-				if (el == kFire) {
-					a.writheFor = std::max(a.writheFor, burnTime_ + 0.5f * o);
-				}
-				a.writheUntil = a.age + a.writheFor;
-				// the reaction table: down.element, down (by default from [Down] fFoetalChance)
-				std::string key = "(fFoetalChance)";
-				const Rule* found = FindRule({ std::string("down.") + ElementName(el), "down" }, key);
-				const Rule  rule = found ? *found :
-				                           ParseRule(fmt::format("foetal:{}, writhe:{}, roll:{}", foetalChance_, (1.0f - foetalChance_) * 0.6f,
-											   (1.0f - foetalChance_) * 0.4f));
-				const int   mode = Choose(rule, { "writhe", "roll", "foetal", "still" });  // -1: writhe
-				const bool  foetal = mode == 2;
-				dl.nm_msg_begin(a.agent, "stopAllBehaviours");
-				dl.nm_msg_send(a.agent, a.world);
-				if (a.chillUntil >= 0.0f) {
-					dl.nm_msg_begin(a.agent, "configureBalanceReset");
-					dl.nm_msg_send(a.agent, a.world);
-				}
-				a.burnUntil = a.shockUntil = a.chillUntil = -1.0f;
-				if (mode == 3) {
-					dl.nm_msg_begin(a.agent, "bodyRelax");
-					dl.nm_msg_set_bool(a.agent, "start", 1);
-				} else if (foetal) {
-					dl.nm_msg_begin(a.agent, "bodyFoetal");
-					dl.nm_msg_set_bool(a.agent, "start", 1);
-					dl.nm_msg_set_float(a.agent, "asymmetry", Rand(0.0f, 0.6f));
-					dl.nm_msg_set_float(a.agent, "backTwist", Rand(-0.5f, 0.5f));
-					dl.nm_msg_set_int(a.agent, "randomSeed", static_cast<int>(Rand(1.0f, 999.0f)));
-				} else {
-					// amplitude, period: harder, bigger and faster (the row's amp / period fix them: fire 2.2 / 0.4, shock 1.3 / 0.3)
-					const float k = rule.Value("amp", 0.8f + 0.6f * o), p = rule.Value("period", 1.1f - 0.4f * o);
-					dl.nm_msg_begin(a.agent, "bodyWrithe");
-					dl.nm_msg_set_bool(a.agent, "start", 1);
-					dl.nm_msg_set_string(a.agent, "mask", "fb");
-					dl.nm_msg_set_float(a.agent, "armAmplitude", k);
-					dl.nm_msg_set_float(a.agent, "legAmplitude", k);
-					dl.nm_msg_set_float(a.agent, "backAmplitude", k);
-					dl.nm_msg_set_float(a.agent, "armPeriod", p * Rand(0.85f, 1.15f));
-					dl.nm_msg_set_float(a.agent, "legPeriod", p * Rand(0.85f, 1.15f));
-					dl.nm_msg_set_float(a.agent, "backPeriod", p * Rand(0.85f, 1.15f));
-					dl.nm_msg_set_bool(a.agent, "rollOverFlag", mode == 1);
-				}
-				if (dl.nm_msg_send(a.agent, a.world) < 0) {
-					logger::error("  down: {}", LastError());
-				}
-				// the current, or the cold's shiver, on top
-				const bool jolt = rule.Has("shock");
-				if (jolt || rule.Has("shiver")) {
-					dl.nm_msg_begin(a.agent, "electrocute");
-					dl.nm_msg_set_bool(a.agent, "start", 1);
-					dl.nm_msg_set_float(a.agent, "stunMag", jolt ? Rand(0.4f, 0.55f) : 0.12f);
-					dl.nm_msg_set_float(a.agent, "stunInterval", jolt ? 0.07f : 0.05f);
-					dl.nm_msg_set_float(a.agent, "largeMult", jolt ? 3.0f : 1.5f);
-					dl.nm_msg_set_float(a.agent, "directionRandomness", 0.5f);
-					dl.nm_msg_send(a.agent, a.world);
-				}
-				static constexpr const char* kHow[]{ "writhing", "rolling", "curled up", "lying still" };
-				logger::info("{:08X}: down: [{}: {}] {}{} for {:.1f} s", a_actor->GetFormID(), key, rule.text, kHow[mode < 0 ? 0 : mode],
-					jolt ? ", convulsing" : rule.Has("shiver") ? ", shivering" : "", a.writheFor);
-			}
-			if (a.writheUntil >= 0.0f && a.age >= a.writheUntil) {
-				a.writheUntil = -1.0f;
-				dl.nm_msg_begin(a.agent, "stopAllBehaviours");
-				dl.nm_msg_send(a.agent, a.world);
-				dl.nm_msg_begin(a.agent, "bodyRelax");
-				dl.nm_msg_set_bool(a.agent, "start", 1);
-				dl.nm_msg_send(a.agent, a.world);
-				logger::info("{:08X}: down: still now", a_actor->GetFormID());
-			}
+			// on the ground: her reaction once down (by what took her down, then still, and Skyrim gets her up), or a
+			// corpse's last moments (a weak writhe now and then, then limp): reactions/ground.cpp
+			StepGround(a, a_actor, fallen);
 			if (a.reelUntil >= 0.0f && a.age >= a.reelUntil) {
 				// the reel is over: she catches herself (the balance task), the element still running goes on over it
 				a.reelUntil = -1.0f;
@@ -534,56 +472,30 @@ namespace delirium
 					logger::info("{:08X}: dying on her feet: collapsing over {:.1f} s", a_actor->GetFormID(), period);
 				}
 			}
-			if (a.death && a.ragdolled && !a.relaxed && !a.pinned) {
-				if (a.writhe && !a.writhing && ((fallen && a.age - a.dyingAt >= dyingReact_) || a.age >= a.relaxAt)) {
-					a.writhing = true;
-					dl.nm_msg_begin(a.agent, "stopAllBehaviours");
-					dl.nm_msg_send(a.agent, a.world);
-					const float stiff = Rand(9.0f, 12.0f), period = a.diePeriod > 0.0f ? a.diePeriod : Rand(2.0f, 4.0f),
-								amp = a.dieAmp >= 0.0f ? a.dieAmp : Rand(0.7f, 1.3f);
-					dl.nm_msg_begin(a.agent, "bodyWrithe");
-					dl.nm_msg_set_bool(a.agent, "start", 1);
-					for (const char* n : { "armStiffness", "legStiffness", "backStiffness" }) {
-						dl.nm_msg_set_float(a.agent, n, stiff);
-					}
-					for (const char* n : { "armPeriod", "legPeriod", "backPeriod" }) {
-						dl.nm_msg_set_float(a.agent, n, period * Rand(0.8f, 1.2f));
-					}
-					for (const char* n : { "armAmplitude", "legAmplitude", "backAmplitude", "kneeAmplitude", "elbowAmplitude" }) {
-						dl.nm_msg_set_float(a.agent, n, amp * Rand(0.8f, 1.2f));
-					}
-					for (const char* n : { "armDamping", "legDamping", "backDamping" }) {
-						dl.nm_msg_set_float(a.agent, n, 1.0f);
-					}
-					dl.nm_msg_send(a.agent, a.world);
-					a.relaxAt = a.age + Rand(1.0f, 2.0f);
-					logger::info("{:08X}: dying: writhe (stiffness {:.1f}, period {:.1f} s) for {:.1f} s", a_actor->GetFormID(), stiff, period, a.relaxAt - a.age);
-				} else if ((!a.writhe || a.writhing) && a.age >= a.relaxAt) {
-					a.relaxed = true;
-					dl.nm_msg_begin(a.agent, "stopAllBehaviours");
-					dl.nm_msg_send(a.agent, a.world);
-					const float relax = Rand(60.0f, 100.0f);
-					dl.nm_msg_begin(a.agent, "bodyRelax");
-					dl.nm_msg_set_bool(a.agent, "start", 1);
-					dl.nm_msg_set_float(a.agent, "relaxation", relax);
-					dl.nm_msg_set_float(a.agent, "damping", 1.0f);
-					dl.nm_msg_send(a.agent, a.world);
-					logger::info("{:08X}: dying: limp (relaxation {:.0f})", a_actor->GetFormID(), relax);
-				}
-			}
 			// thrown: no balancer runs in the air, so Delirium never calls it a fall; down is her head near the ground
 			bool landed = false;
 			if (a.flying > 0 && (!a.knockQueued || a.takeover)) {
 				float hp[3]{}, hq[4]{};
 				dl.nm_agent_get_part_transform(a.agent, kHead, hp, hq);
-				landed = a.ledgeFall ? LedgeLanded(a) : (a.flying == 2 && a.age - a.flyAt > 0.5f && hp[2] < 0.6f) || a.age - a.flyAt > 3.0f;
+				float floorZ = 0.0f;
+				bool  hitGround = false;
+				{
+					const float from[3]{ hp[0], hp[1], hp[2] + 0.1f }, down[3]{ 0.0f, 0.0f, -1.0f };
+					float       dist = 0.0f, n[3]{};
+					if (dl.nm_world_raycast(a.world, from, down, 1.0f, &dist, n) > 0) {
+						floorZ = from[2] - dist;
+						hitGround = true;
+					}
+				}
+				landed = a.ledgeFall ? LedgeLanded(a) : (a.flying == 2 && a.age - a.flyAt > 0.5f && hitGround && hp[2] - floorZ < 0.6f) || a.age - a.flyAt > 3.0f;
 				if (landed) {
-					logger::info("{:08X}: landed after {:.2f} s (head at {:.2f} m)", a_actor->GetFormID(), a.age - a.flyAt, hp[2]);
+					logger::info("{:08X}: landed after {:.2f} s (head {:.2f} m above ground)", a_actor->GetFormID(), a.age - a.flyAt,
+						hitGround ? hp[2] - floorZ : hp[2]);
 					if (a.knockQueued) {
 						// Skyrim's own throw: she is in its ragdoll already, only her reaction on the ground is left
 						a.flying = 0;
-						if (a.writheFor > 0.0f && !a.death) {
-							a.writheAt = a.age + 0.3f;
+						if (a.ground.downFor > 0.0f && !a.death) {
+							a.ground.PlanDown(a.age + 0.3f);
 						}
 					}
 				}
@@ -593,28 +505,21 @@ namespace delirium
 			// on her feet still (the flag can come on the moment a hard hit lands): only once her head is going down
 			float hd[3]{}, hdq[4]{};
 			dl.nm_agent_get_part_transform(a.agent, kHead, hd, hdq);
+			const bool headLow = hd[2] - GroundZ(a, hd) < 1.0f;
 			if (a.pinned) {
-				// dead on her feet: down (as Delirium calls it upright, below), or her time is up: Delirium follows Skyrim's
-				// ragdoll from here, and she dies in Delirium as she lies (the dying plan after a held death)
-				const bool down = (fallen || a.offBalance > 0.25f) && hd[2] < 1.0f;
-				if (down || a.age >= a.pinUntil) {
-					Unpin(a, down ? "she is down" : "her time is up");
-					if (a.death) {
-						float cp[3]{}, cv[3]{};
-						dl.nm_agent_get_com(a.agent, cp, cv);
-						StartDying(a, { cv[0], cv[1], 0.0f }, true);
-					}
-				}
+				// dead on her feet: once down (as Delirium calls it upright, below) Delirium follows Skyrim's ragdoll, and
+				// she dies in Delirium as she lies (the dying plan after dying on her feet)
+				StepPinned(a, (fallen || a.offBalance > 0.25f) && headLow, dt);
 			}
-			if (!a.knockQueued && (a.flying > 0 ? landed : ((fallen || a.offBalance > 0.25f) && hd[2] < 1.0f))) {
+			if (!a.knockQueued && (a.flying > 0 ? landed : ((fallen || a.offBalance > 0.25f) && headLow))) {
 				logger::info("{:08X}: down after {:.2f} s: {}", a_actor->GetFormID(), a.age,
 					a.flying > 0 ? "landed" : fallen ? "Delirium says she fell" : "balance lost for 0.25 s");
 				// balance lost: hand the actor to Skyrim's own ragdoll state now, while our pose is still close to the
 				// animation Skyrim builds its ragdoll from (no push of its own); DriveRagdoll makes it follow Delirium
 				a.knockQueued = true;
 				FreeCombat(a);  // her flag off before Skyrim's knock reads it
-				if (a.writheFor > 0.0f && !a.death) {
-					a.writheAt = a.age + (a.flying > 0 ? 0.3f : 0.7f);
+				if (a.ground.downFor > 0.0f && !a.death) {
+					a.ground.PlanDown(a.age + (a.flying > 0 ? 0.3f : 0.7f));
 				}
 				// the way she is falling (Delirium's head over its pelvis, flat): the knock's source goes behind her
 				float hp[3]{}, pp[3]{}, hq[4]{};
@@ -681,7 +586,7 @@ namespace delirium
 			a.calm = (balancing && !fallen && ke < 2.0f && a.sincePush > 1.0f && !a.knockQueued && a.burnUntil < 0.0f && a.shockUntil < 0.0f && a.chillUntil < 0.0f && a.reelUntil < 0.0f) ? a.calm + dt : 0.0f;
 			// lying still in Skyrim's ragdoll: let go, Skyrim gets up from this pose on its own
 			// (a corpse is held for good: it keeps moving in Delirium until it is really still, so the hold doesn't freeze a slide)
-			a.settled = (a.ragdolled && ke < (a.death ? 0.05f : 1.0f) && (!a.death || a.relaxed) && a.writheAt < 0.0f && a.writheUntil < 0.0f) ? a.settled + dt : 0.0f;
+			a.settled = (a.ragdolled && !a.pinned && ke < (a.death ? 0.05f : 1.0f) && (!a.death || a.ground.ended) && !a.ground.Busy()) ? a.settled + dt : 0.0f;
 			// not while Skyrim's own stagger still runs underneath (the flag itself is ours while held, body/hold.cpp): its clip would show in the fade (Delirium plays the stagger,
 			// Skyrim keeps only its gameplay: the interrupted attack and the staggered state)
 			if (autoRelease_ && a.calm > 1.5f && !a.blendingOut && !a.skyStagger) {

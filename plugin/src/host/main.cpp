@@ -255,8 +255,11 @@ namespace
 				{ REL::RelocationID(62627, 63568), REL::Relocate<std::size_t>(0x7BF, 0x382), &thunk },
 				{ REL::RelocationID(62622, 63563), REL::Relocate<std::size_t>(0x287, 0x285), &thunkPost }
 			};
+			std::array<std::uintptr_t, 2> known{};
+			std::size_t                   k = 0;
 			for (const auto& [id, off, fn] : sites) {
-				const auto site = REL::Relocation<std::uintptr_t>{ id }.address() + off;
+				const auto  site = REL::Relocation<std::uintptr_t>{ id }.address() + off;
+				known[k++] = site;
 				const auto* op = reinterpret_cast<const std::uint8_t*>(site);
 				if (*op != 0xE8 || site + 5 + *reinterpret_cast<const std::int32_t*>(site + 1) != copy) {
 					logger::error("pose hook: +{:X} is not the call to the bone copy +{:X}; not hooked", site - base, copy - base);
@@ -265,6 +268,27 @@ namespace
 				func = SKSE::GetTrampoline().write_call<5>(site, fn);
 				logger::info("pose hook at +{:X}", site - base);
 			}
+			// other calls to the same bone copy (notably the distance-LOD animation graph path, AE +0xBB2B01):
+			// without hooking them, distant NPCs overwrite their bones with Skyrim's LOD pose on alternate frames
+			const auto  text = REL::Module::get().segment(REL::Segment::textx);
+			const auto* b = reinterpret_cast<const std::uint8_t*>(text.address());
+			int         extra = 0;
+			for (std::size_t i = 0; i + 5 <= text.size(); ++i) {
+				if (b[i] != 0xE8) {
+					continue;
+				}
+				const auto at = text.address() + i;
+				if (at == known[0] || at == known[1] || at + 5 + *reinterpret_cast<const std::int32_t*>(b + i + 1) != copy) {
+					continue;
+				}
+				const auto prev = SKSE::GetTrampoline().write_call<5>(at, &thunk);
+				if (!func.address()) {
+					func = prev;
+				}
+				++extra;
+				logger::info("pose hook: also hooked call at +{:X}", at - base);
+			}
+			logger::info("pose hook: {} other call site(s)", extra);
 		}
 	};
 
@@ -426,10 +450,15 @@ namespace
 	{
 		static std::uintptr_t thunk(RE::Actor* a_target, RE::HitData* a_hit)
 		{
+			const bool wasDead = a_target && a_target->IsDead();
 			if (core::Use c; c && a_target && a_hit) {
-				c->onHitData(a_target, a_hit);
+				c->onHitData(a_target, a_hit, false, false);
 			}
-			return func(a_target, a_hit);  // whatever it returns passes through
+			const auto r = func(a_target, a_hit);  // whatever it returns passes through
+			if (core::Use c; c && a_target && a_hit) {
+				c->onHitData(a_target, a_hit, true, !wasDead && a_target->IsDead());
+			}
+			return r;
 		}
 		static inline std::uintptr_t (*func)(RE::Actor*, RE::HitData*){};
 
@@ -448,10 +477,14 @@ namespace
 	{
 		static bool thunk(RE::Actor* a_target, float a_magnitude, RE::Actor* a_source)
 		{
-			const bool was = a_target && a_target->AsActorState()->IsStaggered();
+			bool probed = false;
+			if (core::Use c; c && a_target) {
+				probed = c->beginStagger(a_target);
+			}
+			const bool was = !probed && a_target && a_target->AsActorState()->IsStaggered();
 			const bool r = func(a_target, a_magnitude, a_source);
 			if (core::Use c; c && a_target) {
-				c->onStagger(a_target, a_magnitude, a_source, !was && a_target->AsActorState()->IsStaggered());
+				c->onStagger(a_target, a_magnitude, a_source, !was && a_target->AsActorState()->IsStaggered(), probed);
 			}
 			return r;
 		}
@@ -621,7 +654,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	core::Load();
 	// CommonLib allocates the trampoline once (later requests are ignored): room for every hook (14 bytes each, the
 	// animation hook's extra call sites too) and the entry hooks' copied openings
-	SKSE::AllocTrampoline(512);
+	SKSE::AllocTrampoline(1024);
 	UpdateAnimationInternal::Install();  // does nothing per frame until a body is active
 	PoseToNodes::Install();
 	DriveToPose::Install();

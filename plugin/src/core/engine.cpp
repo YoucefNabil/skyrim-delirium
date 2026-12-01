@@ -211,14 +211,13 @@ namespace delirium
 
 	void Engine::ReleaseAll(const char* a_why)
 	{
-		KillHeld(a_why);
 		std::scoped_lock l(lock_);
-		heldDied_.clear();
 		while (!active_.empty()) {
 			Release(active_.size() - 1, a_why);
 		}
 		skip_.clear();
 		g_skip = 0;
+		wounds_.clear();
 	}
 
 	void Engine::Shutdown()
@@ -228,7 +227,6 @@ namespace delirium
 			g_loadSinkOn = false;
 		}
 		UnhookArrows();
-		KillHeld("core unloading");
 		std::scoped_lock l(lock_);
 		while (!active_.empty()) {
 			Release(active_.size() - 1, "core unloading");

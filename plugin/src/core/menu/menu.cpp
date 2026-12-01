@@ -411,15 +411,25 @@ namespace delirium
 					a_e.MenuRow("down", "Lying down");
 					set("Down", "fWritheTime");
 					set("Down", "fFoetalChance");
+					set("Down", "fClutchChance");
 					Unindent();
 				}
 				if (area("Deaths", "The killing blow, dying standing, and the fall.")) {
 					set("Deaths", "bNoKillMoves");
-					set("Deaths", "fDyingTime");
 					set("Deaths", "fDyingHealth");
 					set("Deaths", "fDeathPush");
+					set("Deaths", "fAgonyChance");
+					set("Deaths", "fThroesChance");
+					set("Deaths", "fSlumpChance");
 					a_e.MenuRow("stand.lethal", "The killing blow");
+					a_e.MenuRow("death", "How the NPC dies standing");
 					a_e.MenuRow("die", "Dying");
+					Unindent();
+				}
+				if (area("Wounds", "A hit on a leg, the hips or the gut stays until it heals: she limps, folds over, and clutches it on the ground.")) {
+					set("Wounds", "bWounds");
+					set("Wounds", "fLegWound");
+					set("Wounds", "fHealTime");
 					Unindent();
 				}
 			}

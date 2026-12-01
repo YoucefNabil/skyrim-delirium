@@ -19,7 +19,7 @@ namespace delirium
 				act = p.get();
 			}
 		}
-		if (act && (act->knockQueued || act->death)) {
+		if (act && act->IsDown()) {
 			DownHit(*act, a_target, a_blow);
 			return;
 		}
@@ -49,7 +49,7 @@ namespace delirium
 				}
 				return;  // Skyrim's own ragdoll, not ours (its get-up, paralysis)
 			}
-			if (a_blow.startChance < 1.0f && !Dying(a_target)) {
+			if (a_blow.startChance < 1.0f && !DeadOnFeet(a_target)) {
 				if (Rand(0.0f, 1.0f) >= a_blow.startChance) {
 					logger::info("{:08X}: {} doesn't bring her in ({:.0f} % chance): Skyrim's own hit", a_target->GetFormID(), a_blow.what, a_blow.startChance * 100.0f);
 					return;
@@ -59,7 +59,7 @@ namespace delirium
 			// a falmer can't keep her feet in Delirium (its balance is a person's): only a blow that puts her down brings
 			// her in (thrown, a knockdown, a killing blow); the rest is Skyrim's own stagger
 			if (Hunched(a_target)) {
-				const bool  held = Dying(a_target);
+				const bool  held = DeadOnFeet(a_target);
 				std::string key;
 				const Rule& rule = PickRule("stand", a_blow, held, key);
 				const bool  thrown = rule.Has("throw") && rule.Value("throw", 6.0f) > 0.0f && (a_blow.type != kBlowShout || a_blow.knocks);
@@ -97,6 +97,7 @@ namespace delirium
 		const bool sees = b.by && b.by.get() != a_actor;
 		if (sees) {
 			LookAt(a, b.by.get(), look);
+			a.by = b.by->GetHandle();
 		}
 		if (b.fly.x != 0.0f || b.fly.y != 0.0f || b.fly.z != 0.0f) {
 			Fly(a, a_actor, b);
@@ -104,12 +105,19 @@ namespace delirium
 		}
 		if (a.flying > 0 && (!a.knockQueued || a.takeover)) {
 			// in the air: the throw's behaviours play on, the blow only adds its push (a killing blow too: she dies once down)
-			if (Dying(a_actor)) {
+			if (DeadOnFeet(a_actor)) {
 				a.heldDeath = true;
 			}
 			const float added = AddPush(a, at, b.dir, std::min(b.push, b.melee ? meleeMaxPush_ : hitMaxPush_));
 			logger::info("{:08X}: {} in the air: push {:.0f} N s added, the throw plays on{} ({})", a_actor->GetFormID(), b.what, added,
 				a.heldDeath ? ", dying" : "", b.note);
+			return;
+		}
+		if (a.pinned && a.feet.started &&
+			((a.feet.style == DeathStyle::Knees && a.feet.step >= 2) || (a.feet.style == DeathStyle::Crawl && a.feet.step >= 3))) {
+			// kneeling or crawling while pinned: a follow-up blow pushes her (can topple her) without wiping out the style
+			const float added = AddPush(a, at, b.dir, std::min(b.push, b.melee ? meleeMaxPush_ : hitMaxPush_));
+			logger::info("{:08X}: {} while dying ({}): push {:.0f} N s added ({})", a_actor->GetFormID(), b.what, StyleName(a.feet.style), added, b.note);
 			return;
 		}
 		if (b.join && a.age - a.lastPushAt < 0.3f) {
@@ -127,7 +135,7 @@ namespace delirium
 		int         r;
 		// a projectile, or a blow past a flinch: Delirium's shot task, wounded where it landed and along it, fighting to
 		// stay on her feet (a blow as GTA's melee set)
-		const bool held = Dying(a_actor);  // the killing blow, held back: she dies on her feet
+		const bool held = DeadOnFeet(a_actor);  // the killing blow: she dies on her feet
 		if (held) {
 			a.heldDeath = true;
 			if (a.collapseAt < 0.0f) {
@@ -137,6 +145,13 @@ namespace delirium
 		// the reaction table: this blow's row (phase, type, strength), the element's layers on top
 		std::string key;
 		Rule        rule = PickRule("stand", b, held, key);
+		if (held) {
+			// how she dies on her feet, by where it landed: its own killing-blow row if it has one (stand.lethal.flop)
+			PickDeathStyle(a, part);
+			if (const Rule* s = StyleRow(a, key)) {
+				rule = *s;
+			}
+		}
 		{
 			const Rule el = ElementRule(b.element);
 			rule.layers.insert(rule.layers.end(), el.layers.begin(), el.layers.end());
@@ -218,24 +233,33 @@ namespace delirium
 				how += fmt::format(", head snaps {:.0f} N s", w);
 			}
 			// if she goes down anyway: on the ground for a while (a blow, half as long)
-			a.writheFor = std::max(a.writheFor, (b.melee ? 0.5f : 1.0f) * (writheTime_ + writheAdd_ * b.oomph));
-			a.writheOomph = std::max(a.writheOomph, b.oomph);
+			a.ground.downFor = std::max(a.ground.downFor, (b.melee ? 0.5f : 1.0f) * (writheTime_ + writheAdd_ * b.oomph));
+			a.ground.oomph = std::max(a.ground.oomph, b.oomph);
 			if (b.element >= 0) {
-				a.writheElement = b.element;
+				a.ground.element = b.element;
 			}
 		}
 		if (r < 0) {
 			logger::error("  {} task: {}", how, LastError());
 		}
+		// where it went in: a leg, the hips or the gut stay weak until it heals (wound:x on the row, 0 none). The task
+		// cleared the injuries queued before it, so hers go on again either way
+		if (r >= 0 && asShot && b.exact) {
+			Wound(a, a_actor, part, at, rule.Value("wound", 1.0f) * (0.75f + 0.5f * b.oomph), how);
+		}
+		ApplyWounds(a, a_actor);
 		const float push = AddPush(a, at, b.dir, want, pelvisShare_);
+		if (held && r >= 0) {
+			StartDeathStyle(a, a_actor, b.dir);
+		}
 		{
 			float hp[3]{}, hq[4]{};
 			dl.nm_agent_get_part_transform(a.agent, kHead, hp, hq);
-			if (hp[2] < 1.0f) {
-				a.writheFor = std::max(a.writheFor, (b.melee ? 0.8f : 1.0f) * (writheTime_ + writheAdd_ * b.oomph));
-				a.writheOomph = std::max(a.writheOomph, b.oomph);
+			if (hp[2] - GroundZ(a, hp) < 1.0f) {
+				a.ground.downFor = std::max(a.ground.downFor, (b.melee ? 0.8f : 1.0f) * (writheTime_ + writheAdd_ * b.oomph));
+				a.ground.oomph = std::max(a.ground.oomph, b.oomph);
 				if (b.element >= 0) {
-					a.writheElement = b.element;
+					a.ground.element = b.element;
 				}
 				how += ", on the ground already";
 			}
@@ -285,7 +309,7 @@ namespace delirium
 		} else {
 			dl.nm_agent_get_part_transform(a.agent, kChest, at, q);
 		}
-		const bool skyrims = a.ragdolled || a.takeover;
+		const bool skyrims = !a.pinned && (a.ragdolled || a.takeover);
 		if (!skyrims) {
 			if (thrown) {
 				const float m = 60.0f * 0.5f;  // about half her weight's worth of the blast
@@ -313,18 +337,18 @@ namespace delirium
 			if (b.element == kFire) {
 				dur = std::max(dur, burnTime_);
 			}
-			const bool other = b.element >= 0 && b.element != a.writheElement;
+			const bool other = b.element >= 0 && b.element != a.ground.element;
 			if (b.element >= 0) {
-				a.writheElement = b.element;
+				a.ground.element = b.element;
 			}
-			a.writheOomph = std::max(a.writheOomph, b.oomph);
-			a.writheFor = std::max(a.writheFor, dur);
-			if (a.writheUntil >= 0.0f && !other) {
-				a.writheUntil = std::max(a.writheUntil, a.age + dur);
-				how += fmt::format(", on the ground {:.1f} s more", a.writheUntil - a.age);
-			} else if (a.writheAt < 0.0f || other) {
-				a.writheFor = a.writheAt >= 0.0f ? std::max(a.writheFor, dur) : dur;  // one still to start keeps its time
-				a.writheAt = a.age + 0.1f;  // a beat after the blow, so the blow itself shows
+			a.ground.oomph = std::max(a.ground.oomph, b.oomph);
+			a.ground.downFor = std::max(a.ground.downFor, dur);
+			if (a.ground.Running() && !other) {
+				a.ground.ExtendTo(a.age + dur);
+				how += fmt::format(", on the ground {:.1f} s more", a.ground.phaseEnd - a.age);
+			} else if (!a.ground.Planned() || other) {
+				a.ground.downFor = a.ground.Planned() ? std::max(a.ground.downFor, dur) : dur;  // one still to start keeps its time
+				a.ground.PlanDown(a.age + 0.1f);  // a beat after the blow, so the blow itself shows
 				how += ", reacting on the ground";
 			}
 			a.settled = 0;
@@ -455,15 +479,15 @@ namespace delirium
 		a.braced = false;
 		a.braceCheckAt = a.age + 0.1f;
 		const float hard = std::clamp(along / std::max(flyMax_, 1e-3f), 0.0f, 1.0f);
-		a.writheFor = writheTime_ + writheAdd_ * std::max(hard, b.oomph);
-		a.writheOomph = std::max(hard, b.oomph);
-		a.writheElement = b.element;
+		a.ground.downFor = writheTime_ + writheAdd_ * std::max(hard, b.oomph);
+		a.ground.oomph = std::max(hard, b.oomph);
+		a.ground.element = b.element;
 		a.lastPushAt = a.age;  // the hit and blast that come with it add nothing more
 		a.lastPush = 1e6f;
 		Reacting(a);
 		static constexpr const char* kModes[]{ "arms windmilling, legs pedalling", "rolled up, legs pedalling", "high fall", "curled up" };
 		logger::info("{:08X}: {}: [{}: {}] thrown {:.1f} m/s along, {:.1f} up, {}{}, tumble {:.0f} N s; writhes {:.1f} s once down ({})", a_actor->GetFormID(),
-			b.what, key, rule.text, along, b.fly.z, kModes[a.flyMode], layer, t, a.writheFor, b.note);
+			b.what, key, rule.text, along, b.fly.z, kModes[a.flyMode], layer, t, a.ground.downFor, b.note);
 	}
 
 	void Engine::Channel(Active& a, RE::Actor* a_actor, const RE::NiPoint3& a_vel, int a_kind)
@@ -478,14 +502,14 @@ namespace delirium
 		// on the ground: rolling in the flames, convulsing, curled up shivering, for as long as it keeps hitting (and a
 		// moment after); before, every tick let her go as lying still and she got up into the next one
 		constexpr float kTail = 1.0f;
-		a.writheElement = a_kind;
-		a.writheOomph = std::max(a.writheOomph, 0.5f);
-		a.writheFor = std::max(a.writheFor, channelLinger_ + kTail);
-		if (a.knockQueued) {
-			if (a.writheUntil >= 0.0f) {
-				a.writheUntil = std::max(a.writheUntil, until + kTail);
-			} else if (a.writheAt < 0.0f) {
-				a.writheAt = a.age;
+		a.ground.element = a_kind;
+		a.ground.oomph = std::max(a.ground.oomph, 0.5f);
+		a.ground.downFor = std::max(a.ground.downFor, channelLinger_ + kTail);
+		if (a.IsDown()) {
+			if (a.ground.Running()) {
+				a.ground.ExtendTo(until + kTail);
+			} else if (!a.ground.Planned()) {
+				a.ground.PlanDown(a.age);
 				now = "down, starting on the ground";
 			}
 			a.settled = 0;
@@ -749,10 +773,10 @@ namespace delirium
 			return;
 		}
 		a.lastType = kBlowKnock;
-		a.writheFor = writheTime_;
-		a.writheOomph = 0.0f;
-		a.writheElement = -1;
-		a.writheAt = a.age + 0.8f;  // once she is down
+		a.ground.downFor = writheTime_;
+		a.ground.oomph = 0.0f;
+		a.ground.element = -1;
+		a.ground.PlanDown(a.age + 0.8f);  // once she is down
 		logger::info("{:08X}: Skyrim's knock, {:.1f} m/s: falling over, breaking the fall, then reacting on the ground", self->GetFormID(), along);
 	}
 

@@ -60,9 +60,9 @@ namespace delirium
 		a.flyAt = a.age;
 		a.braced = false;
 		a.braceCheckAt = a.age + 0.1f;
-		a.writheFor = writheTime_ + writheAdd_ * std::clamp(drop / 10.0f, 0.0f, 1.0f);
-		a.writheOomph = std::clamp(drop / 10.0f, 0.0f, 1.0f);
-		a.writheElement = -1;
+		a.ground.downFor = writheTime_ + writheAdd_ * std::clamp(drop / 10.0f, 0.0f, 1.0f);
+		a.ground.oomph = std::clamp(drop / 10.0f, 0.0f, 1.0f);
+		a.ground.element = -1;
 		Reacting(a);
 	}
 
