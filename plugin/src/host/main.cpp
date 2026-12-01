@@ -268,39 +268,62 @@ namespace
 		}
 	};
 
-	// hkbRagdollDriver::driveToPose (call at AE id 63562 + 0x256): Skyrim drives its ragdoll's rigid bodies before the
-	// physics step. While Delirium owns a ragdolled NPC we steer those bodies onto Delirium's pose here, so Skyrim's
-	// own ragdoll (and with it the actor's position, crosshair, hits and get-up) follows our body. Precision hooks the
-	// same call; write_call chains through it.
+	// Skyrim's ragdoll driver update (AE id 63562) ends in one of two calls, both (driver, dt, context, output pose):
+	// - +0x256 hkbRagdollDriver::driveToPose, while the behaviour output has ragdoll controls on (AE 63776);
+	// - +0x1AE the passive update (AE 58292), which only reads the pose back from the bodies. A death turns the controls
+	//   off ~0.4 s in, so a corpse dying on her feet or writhing after unpin only ever goes through this one.
+	// While Delirium owns a ragdolled NPC we steer Skyrim's bodies onto Delirium's pose around either call, so Skyrim's
+	// own ragdoll (and with it the actor's position, crosshair, hits and get-up) follows our body. Missing the passive
+	// call left corpses unsteered while their meshes drew Delirium's pose: limbs stretched, then a snap at unpin.
+	// Precision hooks the driveToPose call; write_call chains through it.
 	struct DriveToPose
 	{
-		static void thunk(RE::hkbRagdollDriver* a_driver, float a_dt, const void* a_context, void* a_output)
+		using Fn = void(RE::hkbRagdollDriver*, float, const void*, void*);
+
+		static void Drive(Fn* a_func, RE::hkbRagdollDriver* a_driver, float a_dt, const void* a_context, void* a_output)
 		{
 			core::Use c;
 			if (c && c->busy() && a_driver && a_driver->character && a_driver->character->behaviorGraph) {
 				if (auto* graph = reinterpret_cast<RE::BShkbAnimationGraph*>(a_driver->character->behaviorGraph->userData); graph && graph->holder) {
 					auto* holder = graph->holder;
 					c->driveRagdoll(holder, a_driver, a_dt, false);
-					func(a_driver, a_dt, a_context, a_output);
+					a_func(a_driver, a_dt, a_context, a_output);
 					// Skyrim's driver may set its own velocities: ours go back on top
 					c->driveRagdoll(holder, a_driver, a_dt, true);
 					return;
 				}
 			}
-			func(a_driver, a_dt, a_context, a_output);
+			a_func(a_driver, a_dt, a_context, a_output);
 		}
-		static inline REL::Relocation<decltype(thunk)> func;
+
+		static void thunk(RE::hkbRagdollDriver* a_d, float a_dt, const void* a_c, void* a_o) { Drive(func.get(), a_d, a_dt, a_c, a_o); }
+		static void thunkPassive(RE::hkbRagdollDriver* a_d, float a_dt, const void* a_c, void* a_o) { Drive(passive.get(), a_d, a_dt, a_c, a_o); }
+		static inline REL::Relocation<Fn> func;
+		static inline REL::Relocation<Fn> passive;
 
 		static void Install()
 		{
 			const auto base = REL::Module::get().base();
-			const auto site = REL::Relocation<std::uintptr_t>{ REL::RelocationID(62621, 63562) }.address() + REL::Relocate<std::size_t>(0x25B, 0x256);
+			const auto update = REL::Relocation<std::uintptr_t>{ REL::RelocationID(62621, 63562) }.address();
+			const auto site = update + REL::Relocate<std::size_t>(0x25B, 0x256);
 			if (*reinterpret_cast<const std::uint8_t*>(site) != 0xE8) {
 				logger::error("ragdoll hook: +{:X} is not a call; not hooked", site - base);
 				return;
 			}
 			func = SKSE::GetTrampoline().write_call<5>(site, thunk);
 			logger::info("ragdoll hook at +{:X} (was calling +{:X})", site - base, func.address() - base);
+
+			// the passive call: read in 1.5.97's code (SE id 57724 at +0x1B3) and 1.6.1170's (AE 58292 at +0x1AE, the same in
+			// 1.7.104); both start by returning when the driver has no ragdoll instance (+0x88) or it is off (+0xC6)
+			const auto other = update + REL::Relocate<std::size_t>(0x1B3, 0x1AE);
+			const auto want = REL::Relocation<std::uintptr_t>{ REL::RelocationID(57724, 58292) }.address();
+			if (*reinterpret_cast<const std::uint8_t*>(other) != 0xE8 ||
+				other + 5 + *reinterpret_cast<const std::int32_t*>(other + 1) != want) {
+				logger::error("passive ragdoll hook: +{:X} is not the call to +{:X}; not hooked", other - base, want - base);
+				return;
+			}
+			passive = SKSE::GetTrampoline().write_call<5>(other, thunkPassive);
+			logger::info("passive ragdoll hook at +{:X} (was calling +{:X})", other - base, passive.address() - base);
 		}
 	};
 

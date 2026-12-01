@@ -93,6 +93,18 @@ namespace delirium
 			return std::isfinite(a.t.x) && std::isfinite(a.t.y) && std::isfinite(a.t.z) && std::abs(a.t.x) < 1e6f && std::abs(a.t.y) < 1e6f &&
 			       std::abs(a.t.z) < 1e6f;
 		}
+		// A child's collision layer. Called through the vtable: CommonLib declares GetCollisionFilterInfo (slot 4) as
+		// returning CFilter, and MSVC returns a class from a member function through a hidden pointer, so the call
+		// put a stack address where Havok reads the key (it returns a plain hkUint32 in eax) and every list shape faulted.
+		RE::COL_LAYER ChildLayer(const RE::hkpShapeContainer* a_c, RE::hkpShapeKey a_key)
+		{
+			using Fn = std::uint32_t (*)(const RE::hkpShapeContainer*, RE::hkpShapeKey);
+			const auto fn = (*reinterpret_cast<Fn* const*>(a_c))[4];
+			RE::CFilter f;
+			f.filter = fn(a_c, a_key);
+			return f.GetCollisionLayer();
+		}
+
 		bool ShapeOk(const RE::hkpShape* s)
 		{
 			return s && static_cast<std::uint32_t>(s->type) < static_cast<std::uint32_t>(Type::kTotal);
@@ -269,10 +281,12 @@ namespace delirium
 				RE::hkpShapeBuffer buf;
 				auto               one = [&](RE::hkpShapeKey k) {
                     // a list's children carry their own layers (a mesh's triangles carry materials)
-                    if (parent->type == Type::kList && !StaticLayer(c->GetCollisionFilterInfo(k).GetCollisionLayer()) &&
-                        c->GetCollisionFilterInfo(k).GetCollisionLayer() != RE::COL_LAYER::kUnidentified) {
-                        ++st.skippedLayer;
-                        return;
+                    if (parent->type == Type::kList) {
+                        const auto layer = ChildLayer(c, k);
+                        if (!StaticLayer(layer) && layer != RE::COL_LAYER::kUnidentified) {
+                            ++st.skippedLayer;
+                            return;
+                        }
                     }
                     const auto* child = c->GetChildShape(k, buf);
                     if (ShapeOk(child)) {
