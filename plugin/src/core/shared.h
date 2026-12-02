@@ -32,8 +32,12 @@ namespace delirium
 	constexpr int                 kHead = 12;
 	constexpr float               kKnockStagger = 1.5f;  // a shout's stagger effect from which Skyrim knocks down (Fus Ro Dah)
 
-	inline std::mt19937                  g_rng{ std::random_device{}() };
-	inline float                         Rand(float a_lo, float a_hi) { return std::uniform_real_distribution<float>(a_lo, a_hi)(g_rng); }
+	inline std::mt19937& Rng()
+	{
+		thread_local std::mt19937 rng{ std::random_device{}() };
+		return rng;
+	}
+	inline float Rand(float a_lo, float a_hi) { return std::uniform_real_distribution<float>(a_lo, a_hi)(Rng()); }
 
 	// ---- Delirium's C API, loaded at runtime from SKSE/Plugins/SkyrimDelirium/delirium_physics.dll
 #define DL_FNS(X)                                                                                           \

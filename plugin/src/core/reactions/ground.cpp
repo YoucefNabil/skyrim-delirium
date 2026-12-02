@@ -8,10 +8,13 @@ namespace delirium
 {
 	namespace
 	{
-		void Stop(NmAgent* a_agent, NmWorld* a_world)
+		void Stop(NmAgent* a_agent, NmWorld* a_world, EnvState& a_env)
 		{
 			dl.nm_msg_begin(a_agent, "stopAllBehaviours");
 			dl.nm_msg_send(a_agent, a_world);
+			a_env.stairs = false;
+			a_env.stairsStill = 0.0f;
+			a_env.water = false;
 		}
 
 		// these joints (null: all) let go by a_relaxation %, holding the pose they are in or not
@@ -88,7 +91,24 @@ namespace delirium
 		const auto  roll = [&](std::string_view n, float a_or) { return Rand(0.0f, 1.0f) < (a_rule.Has(n) ? a_rule.Value(n, 1.0f) : a_or); };
 		std::string plan;
 		bool        didActive = false;
-		if (roll("agony", agonyChance_)) {
+		if (a_rule.Has("shock")) {
+			GroundPhase sh;
+			sh.act = GroundAct::Shock;
+			sh.dying = true;
+			sh.time = Rand(1.2f, 2.2f);
+			g.phases.push_back(sh);
+			plan += "shock convulsion, ";
+			didActive = true;
+		} else if (a_rule.Has("shiver")) {
+			GroundPhase fr;
+			fr.act = GroundAct::Freeze;
+			fr.dying = true;
+			fr.time = Rand(1.4f, 2.4f);
+			g.phases.push_back(fr);
+			plan += "frost shiver, ";
+			didActive = true;
+		}
+		if (!didActive && roll("agony", agonyChance_)) {
 			// a hand on the wound, looking at her killer, her legs drawn up and pushing weakly
 			GroundPhase c;
 			c.act = GroundAct::Clutch;
@@ -104,6 +124,7 @@ namespace delirium
 			GroundPhase w;
 			w.act = GroundAct::Writhe;
 			w.dying = true;
+			w.roll = a_rule.Has("roll");
 			w.time = Rand(1.0f, 2.0f);
 			w.stiffness = Rand(9.0f, 12.0f);
 			w.period = a_rule.Value("period", -1.0f);
@@ -111,7 +132,7 @@ namespace delirium
 			w.amp = a_rule.Value("amp", -1.0f);
 			w.amp = w.amp >= 0.0f ? w.amp : Rand(0.7f, 1.3f);
 			g.phases.push_back(w);
-			plan += "writhe, ";
+			plan += w.roll ? "burn roll, " : "writhe, ";
 		}
 		if (roll("throes", throesChance_)) {
 			// her legs kick and twitch as they give out, weaker each time, the rest of her loose
@@ -146,7 +167,7 @@ namespace delirium
 		GroundPhase limp;
 		limp.act = GroundAct::Limp;
 		limp.dying = true;
-		limp.relax = Rand(60.0f, 100.0f);
+		limp.relax = a_rule.Has("relax") ? std::clamp(a_rule.Value("relax", 80.0f), 0.0f, 100.0f) : Rand(60.0f, 100.0f);
 		g.phases.push_back(limp);
 		// anything before limp starts once she is down (and the dying shot has played), at the latest when she would go limp
 		if (g.phases.size() > 1) {
@@ -159,7 +180,7 @@ namespace delirium
 	{
 		auto& g = a.ground;
 		// a corpse's phases play in Skyrim's ragdoll only, and not while she is dead on her feet
-		if (g.dying && (!a.ragdolled || a.pinned)) {
+		if (g.dying && (!a.IsRagdolled() || a.IsPinned())) {
 			return;
 		}
 		if (g.Planned()) {
@@ -171,7 +192,7 @@ namespace delirium
 				// alive: what took her down picks it now; the fire, the current or the cold run on in it, not beside it
 				g.phases = DownPhases(a);
 				g.next = 0;
-				Stop(a.agent, a.world);
+				Stop(a.agent, a.world, a.env);
 				if (a.chillUntil >= 0.0f) {
 					dl.nm_msg_begin(a.agent, "configureBalanceReset");
 					dl.nm_msg_send(a.agent, a.world);
@@ -218,14 +239,48 @@ namespace delirium
 		const auto id = a_actor->GetFormID();
 		const auto partName = [&] { return p.part >= 0 ? rig_[static_cast<std::size_t>(p.part)].name : std::string("belly"); };
 		switch (p.act) {
+		case GroundAct::Shock:
+			Stop(a.agent, a.world, a.env);
+			dl.nm_msg_begin(a.agent, "electrocute");
+			dl.nm_msg_set_bool(a.agent, "start", 1);
+			dl.nm_msg_set_bool(a.agent, "applyStiffness", 1);
+			dl.nm_msg_set_float(a.agent, "stunMag", Rand(0.4f, 0.55f));
+			dl.nm_msg_set_float(a.agent, "stunInterval", 0.07f);
+			dl.nm_msg_set_float(a.agent, "largeMult", 3.0f);
+			dl.nm_msg_set_float(a.agent, "directionRandomness", 0.6f);
+			if (dl.nm_msg_send(a.agent, a.world) < 0) {
+				logger::error("  dying shock: {}", LastError());
+			}
+			logger::info("{:08X}: dying: shock convulsion for {:.1f} s", id, p.time);
+			return;
+		case GroundAct::Freeze:
+			Stop(a.agent, a.world, a.env);
+			dl.nm_msg_begin(a.agent, "bodyFoetal");
+			dl.nm_msg_set_bool(a.agent, "start", 1);
+			dl.nm_msg_set_float(a.agent, "stiffness", 9.0f);
+			dl.nm_msg_set_float(a.agent, "dampingFactor", 1.4f);
+			dl.nm_msg_set_float(a.agent, "asymmetry", Rand(0.1f, 0.5f));
+			dl.nm_msg_set_float(a.agent, "backTwist", Rand(-0.3f, 0.3f));
+			dl.nm_msg_set_int(a.agent, "randomSeed", static_cast<int>(Rand(1.0f, 999.0f)));
+			dl.nm_msg_send(a.agent, a.world);
+			dl.nm_msg_begin(a.agent, "electrocute");
+			dl.nm_msg_set_bool(a.agent, "start", 1);
+			dl.nm_msg_set_bool(a.agent, "applyStiffness", 0);
+			dl.nm_msg_set_float(a.agent, "stunMag", 0.12f);
+			dl.nm_msg_set_float(a.agent, "stunInterval", 0.05f);
+			dl.nm_msg_set_float(a.agent, "largeMult", 1.5f);
+			dl.nm_msg_set_float(a.agent, "directionRandomness", 0.4f);
+			dl.nm_msg_send(a.agent, a.world);
+			logger::info("{:08X}: dying: curled shivering for {:.1f} s", id, p.time);
+			return;
 		case GroundAct::Limp:
-			Stop(a.agent, a.world);
+			Stop(a.agent, a.world, a.env);
 			Relax(a.agent, a.world, nullptr, p.relax, false);
 			logger::info("{:08X}: dying: limp (relaxation {:.0f})", id, p.relax);
 			return;
 		case GroundAct::Spasm:
 			if (p.stop) {
-				Stop(a.agent, a.world);
+				Stop(a.agent, a.world, a.env);
 				Relax(a.agent, a.world, nullptr, 55.0f, true);
 			}
 			dl.nm_msg_begin(a.agent, "electrocute");
@@ -248,7 +303,7 @@ namespace delirium
 		case GroundAct::Slump:
 			if (p.stop) {
 				// what played before stops; hold loosely (never stiffer than Spasm's 55% relax) as each group lets go
-				Stop(a.agent, a.world);
+				Stop(a.agent, a.world, a.env);
 				Relax(a.agent, a.world, nullptr, 60.0f, true);
 			}
 			for (const auto& m : Split(p.masks)) {
@@ -258,7 +313,7 @@ namespace delirium
 			return;
 		case GroundAct::Writhe:
 			if (p.dying) {
-				Stop(a.agent, a.world);
+				Stop(a.agent, a.world, a.env);
 				dl.nm_msg_begin(a.agent, "bodyWrithe");
 				dl.nm_msg_set_bool(a.agent, "start", 1);
 				for (const char* n : { "armStiffness", "legStiffness", "backStiffness" }) {
@@ -273,14 +328,15 @@ namespace delirium
 				for (const char* n : { "armDamping", "legDamping", "backDamping" }) {
 					dl.nm_msg_set_float(a.agent, n, 1.0f);
 				}
+				dl.nm_msg_set_bool(a.agent, "rollOverFlag", p.roll);
 				dl.nm_msg_send(a.agent, a.world);
-				logger::info("{:08X}: dying: writhe (stiffness {:.1f}, period {:.1f} s) for {:.1f} s", id, p.stiffness, p.period, p.time);
+				logger::info("{:08X}: dying: {} (stiffness {:.1f}, period {:.1f} s) for {:.1f} s", id, p.roll ? "burn roll" : "writhe", p.stiffness, p.period, p.time);
 				return;
 			}
 			break;
 		case GroundAct::Clutch:
 			if (p.dying) {
-				Stop(a.agent, a.world);
+				Stop(a.agent, a.world, a.env);
 				Clutch(a, p);
 				logger::info("{:08X}: dying: agony, a hand on the {}, for {:.1f} s", id, partName(), p.time);
 				return;
@@ -289,7 +345,7 @@ namespace delirium
 		case GroundAct::Still:
 			if (p.time < 0.0f) {
 				// the end of her reaction: still, Skyrim gets her up
-				Stop(a.agent, a.world);
+				Stop(a.agent, a.world, a.env);
 				dl.nm_msg_begin(a.agent, "bodyRelax");
 				dl.nm_msg_set_bool(a.agent, "start", 1);
 				dl.nm_msg_send(a.agent, a.world);

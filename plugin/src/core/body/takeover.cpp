@@ -70,7 +70,7 @@ namespace delirium
 		const float        gap = PartsFromBones(*act, pos, rot, &detail);
 		logger::info("{:08X}: joint vs bone gap, worst {:.3} m:{}", a_actor->GetFormID(), gap, detail);
 		// the pose for replaying offline (fit-test REPLAY=): per part, ref bone world rotation rows and the joint bones' positions
-		{
+		if (trace_ || recordPoses_) {
 			auto rel = [&](RE::NiAVObject* n) {
 				const auto w = (n->world.translate - act->origin) * kUnit;
 				return V3{ w.x, w.y, w.z };
@@ -174,9 +174,11 @@ namespace delirium
 				ApplyWounds(*act, a_actor);
 			}
 		}
-		act->takeover = a_takeover;
-		act->death = a_death;
-		act->knockQueued = a_takeover;  // Skyrim's ragdoll state is already on: no knock of our own
+		if (a_takeover) {
+			act->EnterTakeover(a_death);
+		} else {
+			act->death = a_death;
+		}
 		logger::info("{:08X} '{}': active{}; scale {:.2}, pelvis at {:.2} m, head at {:.2} m, heading {:.2}", a_actor->GetFormID(), a_actor->GetName(),
 			a_takeover ? " (took over Skyrim's ragdoll)" : "", act->scale, pos[0].z, pos[kHead].z, heading);
 		active_.push_back(std::move(act));

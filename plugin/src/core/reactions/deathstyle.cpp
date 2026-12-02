@@ -80,20 +80,22 @@ namespace delirium
 		}
 	}
 
-	void Engine::PickDeathStyle(Active& a, int a_part)
+	void Engine::PickDeathStyle(Active& a, int a_part, bool a_fromBehind)
 	{
 		auto& f = a.feet;
 		if (f.picked) {
 			return;
 		}
 		f.picked = true;
-		// the reaction table: death.site, death (built in: legs kneel or crawl, the gut kneels, the head flops)
+		// the reaction table: headshots keep death.head; hits from behind / backstabs try death.back before death.site, then death
 		const char* site = SiteName(a_part);
+		const bool  head = a_part == kNeck || a_part == kHead;
 		std::string key = "(none: fight)";
-		const Rule* row = FindRule({ std::string("death.") + site, "death" }, key);
+		const Rule* row = (!head && a_fromBehind) ? FindRule({ "death.back", std::string("death.") + site, "death" }, key)
+		                                          : FindRule({ std::string("death.") + site, "death" }, key);
 		const int   i = row ? Choose(*row, { kDeathStyles[0], kDeathStyles[1], kDeathStyles[2], kDeathStyles[3], kDeathStyles[4] }) : -1;
 		f.style = i < 0 ? DeathStyle::Fight : static_cast<DeathStyle>(i);
-		logger::info("  dying on her feet, hit in the {}: {} [{}: {}]", site, StyleName(f.style), key, row ? row->text : "");
+		logger::info("  dying on her feet, hit in the {}{}: {} [{}: {}]", site, a_fromBehind ? " from behind" : "", StyleName(f.style), key, row ? row->text : "");
 	}
 
 	const Engine::Rule* Engine::StyleRow(const Active& a, std::string& a_key) const
@@ -122,17 +124,28 @@ namespace delirium
 			return;
 		case DeathStyle::Stagger:
 			{
-				// a steady lean along the blow keeps her stepping until her legs can't (fit-test: 0.12-0.18 goes 2.5-3 m in
-				// 3-4 s, then down); the collapse after it in case she catches herself
-				const V3    d = Turn(f.away, Rand(-0.8f, 0.8f));
-				const float lean = Rand(0.12f, 0.18f);
-				const float dir[3]{ d.x, d.y, 0.0f };
-				dl.nm_msg_begin(a.agent, "leanInDirection");
-				dl.nm_msg_set_float(a.agent, "leanAmount", lean);
-				dl.nm_msg_set_vec3(a.agent, "dir", dir);
-				Send(a.agent, a.world, "stagger lean");
-				a.collapseAt = a.age + Rand(3.5f, 4.5f);
-				logger::info("{:08X}: dying on her feet: staggering on (lean {:.2f}), collapsing in {:.1f} s at the latest", id, lean, a.collapseAt - a.age);
+				// Delirium's staggerFall: step-by-step weakening legs, random push-off stagger steps, progressive lean
+				// until her legs give out (the collapse after it in case she stays up)
+				const int   steps = static_cast<int>(Rand(3.0f, 6.99f));
+				const float dur = Rand(2.0f, 3.2f);
+				const V3    d = Turn(f.away, Rand(-0.6f, 0.6f));
+				const V3    lookAt = Add(PartAt(a.agent, 0), Scl(d, 2.5f));
+				const float lp[3]{ lookAt.x, lookAt.y, lookAt.z };
+				dl.nm_msg_begin(a.agent, "staggerFall");
+				dl.nm_msg_set_bool(a.agent, "start", 1);
+				dl.nm_msg_set_float(a.agent, "lowerBodyStiffness", 11.0f);
+				dl.nm_msg_set_float(a.agent, "lowerBodyStiffnessEnd", 3.0f);
+				dl.nm_msg_set_int(a.agent, "stepsTillStartEnd", steps);
+				dl.nm_msg_set_float(a.agent, "timeStartEnd", dur);
+				dl.nm_msg_set_float(a.agent, "rampTimeToEndValues", 1.5f);
+				dl.nm_msg_set_float(a.agent, "staggerStepProb", 0.65f);
+				dl.nm_msg_set_float(a.agent, "leanInDirMaxF", 0.25f);
+				dl.nm_msg_set_float(a.agent, "leanInDirMaxB", 0.18f);
+				dl.nm_msg_set_vec3(a.agent, "headLookPos", lp);
+				Send(a.agent, a.world, "staggerFall");
+				a.collapseAt = a.age + dur + 1.5f;
+				logger::info("{:08X}: dying on her feet: staggering on ({} steps / {:.1f} s staggerFall), collapsing in {:.1f} s at the latest", id, steps, dur,
+					a.collapseAt - a.age);
 				return;
 			}
 		case DeathStyle::Knees:

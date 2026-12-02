@@ -37,15 +37,16 @@ namespace delirium
 				"down.element, down. With no row: [Down] fClutchChance (when hurt) and fFoetalChance (foetal, else 60% writhe, 40% roll).\n"
 				"Choices by weight: writhe, roll, foetal, still, clutch (hand on wound). Layers: amp:x, period:s (the writhe's size and s per cycle), shock, shiver." },
 			{ "death", "Dying standing: how the NPC goes down",
-				"death.site, then death: where the killing blow landed (head, chest, gut, legs). Choices by weight:\n"
+				"death.site, then death: where the killing blow landed (head, back, chest, gut, legs). Choices by weight:\n"
 				"fight (fights it until the strength goes: stand.lethal's collapse), stagger (keeps stumbling on along the blow and drops), "
 				"knees (sinks to the knees, looks at the killer, topples), crawl (goes down and crawls away), flop (dead on the spot).\n"
 				"A style's own killing blow: stand.lethal.style (built in: stand.lethal.flop=shot:0, headsnap). death=fight: as before." },
 			{ "die", "Dying: as the NPC dies",
 				"die.held(.element) after dying standing, else die.element, die.type, die. With no row: from [Deaths].\n"
 				"shot[:health] (the dying shot; none: no shot), push[:x] (fDeathPush x), catch:chance (arms out to break the fall), "
-				"agony:chance (clutching the wound), writhe:chance (a weak writhe before limp), throes:chance (leg spasms), slump:chance (part-by-part release), "
-				"amp:x, period:s. E.g. die.fire=shot:40, push, writhe:1, amp:1.6, period:1.5" },
+				"agony:chance (clutching the wound), writhe:chance (a weak writhe before limp), roll (writhe rolls over), shock (convulsing), "
+				"shiver (curled shivering), throes:chance (leg spasms), slump:chance (part-by-part release), relax:0-100 (final limpness), "
+				"amp:x, period:s. E.g. die.fire=shot:50, push, writhe:1, roll, amp:1.8, period:0.6" },
 		};
 
 		std::string_view First(std::string_view a_key) { return a_key.substr(0, a_key.find('.')); }
@@ -69,7 +70,7 @@ namespace delirium
 				{ "blast", "explosions" }, { "stagger", "staggers, no hit" }, { "knock", "knocked down by Skyrim" }, { "shout", "shouts" },
 				{ "bump", "run into" }, { "other", "anything else" }, { "frost", "frost" }, { "fire", "fire" }, { "shock", "shock" }, { "magic", "other magic" },
 				{ "light", "light" }, { "heavy", "heavy" }, { "lethal", "killing blow" }, { "far", "far (high fall)" }, { "held", "after dying standing" },
-				{ "head", "hit in the head" }, { "chest", "hit in the chest" }, { "gut", "hit in the gut" }, { "legs", "hit in the legs or hips" },
+				{ "head", "hit in the head" }, { "back", "hit from behind / sneak" }, { "chest", "hit in the chest" }, { "gut", "hit in the gut" }, { "legs", "hit in the legs or hips" },
 				{ "fight", "fighting it" }, { "knees", "to the knees" }, { "crawl", "crawling away" }, { "flop", "flop" },
 				{ "word1", "1st word (Fus)" }, { "word2", "2nd word (Fus Ro)" }, { "word3", "3rd word (Fus Ro Dah)" } };
 			if (a_key == "stand.lethal.stagger") {
@@ -168,7 +169,7 @@ namespace delirium
 					out.push_back("fly." + w + ".far");
 				}
 			} else if (p == "death") {
-				for (const char* s : { "head", "chest", "gut", "legs" }) {
+				for (const char* s : { "head", "back", "chest", "gut", "legs" }) {
 					out.push_back(p + "." + s);
 				}
 			} else if (p == "downhit") {
@@ -382,10 +383,15 @@ namespace delirium
 					{ "agony", Value, "Agony", "Chance the NPC lies clutching the wound first, looking at the killer", 0.0f, 1.0f,
 						std::numeric_limits<float>::quiet_NaN(), "[Deaths] Death agony chance" },
 					{ "writhe", Value, "Writhe first", "Chance of a weak writhe on the ground before the NPC goes limp", 0.0f, 1.0f, 1.0f },
+					{ "roll", Flag, "Roll over", "The dying writhe rolls the body over (burning)" },
+					{ "shock", Flag, "Shock convulsion", "Convulsing with stiff muscles before slumping / limp" },
+					{ "shiver", Flag, "Frost shiver", "Curled up shivering before stiff limp" },
 					{ "throes", Value, "Leg spasms", "Chance the legs kick and twitch as they give out", 0.0f, 1.0f,
 						std::numeric_limits<float>::quiet_NaN(), "[Deaths] Leg spasms chance" },
 					{ "slump", Value, "Slump", "Chance the corpse lets go part by part (body, arms, head) before limp", 0.0f, 1.0f,
 						std::numeric_limits<float>::quiet_NaN(), "[Deaths] Slump chance" },
+					{ "relax", Value, "Final limpness", "Final bodyRelax relaxation (0 stiff rigor, 100 completely limp)", 0.0f, 100.0f,
+						std::numeric_limits<float>::quiet_NaN(), "60-100 random" },
 					{ "amp", Value, "Writhe size", "That writhe's size", 0.0f, 3.0f, std::numeric_limits<float>::quiet_NaN(), "the default" },
 					{ "period", Value, "Writhe speed", "That writhe's s per cycle", 0.1f, 3.0f, std::numeric_limits<float>::quiet_NaN(), "the default" },
 				};

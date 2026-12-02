@@ -5,6 +5,7 @@
 #include "vec.h"
 #include "body/skyrim_body.h"
 #include "reactions/deathstyle.h"
+#include "reactions/env.h"
 #include "reactions/ground.h"
 #include "reactions/wounds.h"
 
@@ -113,6 +114,7 @@ namespace delirium
 		void AfterPoseImpl(RE::Actor* a_actor, bool a_postPhysics);  // right after Skyrim copied its pose into the bones: ours go on
 		void DriveRagdoll(RE::Actor* a_actor, RE::hkbRagdollDriver* a_driver, float a_dt, bool a_after);  // around Skyrim's ragdoll drive
 		static bool Busy();                                     // any body active (cheap, no lock)
+		static bool Tracing() { return g_trace_.load(std::memory_order_relaxed); }
 		bool KeepsDown(RE::Actor* a_actor);                     // Delirium still moves this fallen body: no get-up yet
 		void AfterRootMove(RE::Actor* a_actor);                 // Skyrim just put the 3D root on the actor: our bones stay put
 		// what hit her: an arrow or bolt, or a destruction spell's projectile by its element
@@ -190,22 +192,105 @@ namespace delirium
 			float                              dtSum{};
 			float                              scale{ 1.0f };  // the NPC's skeleton scale
 			bool                               logged{};
-			// Skyrim's side: upright we move the actor under the pelvis; fallen, Skyrim's own ragdoll state carries it
-			bool                               knockQueued{}, wasBalancing{};
-			// she is down in Skyrim's ragdoll state and its bodies are her body: they lead, Delirium follows with torques
-			// after F7's lead-in. Not the same as sky.linked (we know how the bodies sit on Delirium's parts).
-			bool                               ragdolled{};
-			bool                               takeover{};  // started from Skyrim's own ragdoll (not F7)
+			// lifecycle phase (mutually exclusive): body ownership and how Delirium & Skyrim's ragdoll interact
+			enum class Phase : std::uint8_t
+			{
+				Upright,      // standing on her feet: Delirium leads, Skyrim is not ragdolled
+				Airborne,     // thrown or dropped off a ledge: Delirium leads in the air until landed
+				PinnedDeath,  // dead on her feet (or kneeling/crawling): Delirium leads, Skyrim's death ragdoll pinned to our pose
+				Knocking,     // knocked down, died, or taken over: waiting for Skyrim's ragdoll to calibrate
+				LeadIn,       // Skyrim's ragdoll calibrated from our fall: 0.15 s lead-in before torque mode
+				Ragdoll,      // Skyrim's ragdoll owns the body; Delirium follows in torque mode
+			};
+			static constexpr const char* PhaseName(Phase a_p)
+			{
+				constexpr const char* kNames[]{ "Upright", "Airborne", "PinnedDeath", "Knocking", "LeadIn", "Ragdoll" };
+				return kNames[static_cast<std::size_t>(a_p)];
+			}
+			Phase                              phase{ Phase::Upright };
+			bool                               calibrated{};  // Skyrim's ragdoll bodies calibrated (sky.linked set via Calibrate)
+			bool                               wasBalancing{};
+			bool                               takeover{};    // started from Skyrim's own ragdoll (skips LeadIn, runs InheritVelocity)
 			// upright: her AI held (no arrows, casts or swings, body/hold.cpp); Skyrim's own stagger when we took her and its time left
 			bool                               holding{}, skyStagger{}, staggerProbe{};
 			float                              skyStaggerLeft{};
 			RE::Actor*                         heldActor{};  // as registered for the handler gates (compared, never read)
 			bool                               death{};     // a corpse: dies in Delirium, then fades over to Skyrim's ragdoll
 			bool                               heldDeath{};  // dying on her feet: her killing blow's reaction plays as dying
-			bool                               pinned{};    // dead on her feet: Skyrim's ragdoll follows Delirium's pose exactly until she is down
-			// down in Skyrim's ragdoll (knocked or unpinned dying); false while standing or dying on her feet (pinned)
-			[[nodiscard]] bool                 IsDown() const { return !pinned && (knockQueued || death || ragdolled); }
+			bool                               airDeath{};   // died mid-air: falling death plays until she lands, then ground dying phases
+			[[nodiscard]] bool                 IsPinned() const { return phase == Phase::PinnedDeath; }
+			// down in Skyrim's ragdoll (knocked or unpinned dying); false while standing, airborne or pinned dying
+			[[nodiscard]] bool                 IsDown() const { return phase == Phase::Knocking || phase == Phase::LeadIn || phase == Phase::Ragdoll; }
 			[[nodiscard]] bool                 IsUpright() const { return !IsDown(); }
+			[[nodiscard]] bool                 IsTorqueMode() const { return phase == Phase::Ragdoll; }
+			[[nodiscard]] bool                 IsRagdolled() const { return phase == Phase::LeadIn || phase == Phase::Ragdoll || (phase == Phase::PinnedDeath && calibrated); }
+			[[nodiscard]] bool                 HasKnock() const { return IsDown() || (phase == Phase::PinnedDeath && death); }
+			[[nodiscard]] bool                 InAir() const { return flying > 0 && (phase == Phase::Airborne || (takeover && IsDown())); }
+			void                               EnterTakeover(bool a_death)
+			{
+				phase = Phase::Knocking;
+				takeover = true;
+				death = a_death;
+			}
+			void                               EnterAirborne(bool a_ledge = false)
+			{
+				if (phase == Phase::Upright) {
+					phase = Phase::Airborne;
+				}
+				flying = 1;
+				ledgeFall = a_ledge;
+				flyAt = age;
+				braced = false;
+				braceCheckAt = age + 0.1f;
+			}
+			void                               EnterPinnedDeath(RE::FormID a_id)
+			{
+				phase = Phase::PinnedDeath;
+				pinAt = age;
+				pinStill = 0.0f;
+				pinId = a_id;
+			}
+			void                               EnterKnocking()
+			{
+				phase = Phase::Knocking;
+				flying = 0;
+				ledgeFall = false;
+			}
+			void                               LandFromAir()
+			{
+				flying = 0;
+				ledgeFall = false;
+				if (phase == Phase::Airborne) {
+					phase = calibrated ? ((takeover || age - ragdollAge >= 0.15f) ? Phase::Ragdoll : Phase::LeadIn) : Phase::Knocking;
+				}
+			}
+			void                               OnCalibrated()
+			{
+				calibrated = true;
+				ragdollAge = age;
+				if (phase == Phase::Knocking) {
+					phase = takeover ? Phase::Ragdoll : Phase::LeadIn;
+				}
+			}
+			void                               AdvanceLeadIn()
+			{
+				if (phase == Phase::LeadIn && age - ragdollAge >= 0.15f) {
+					phase = Phase::Ragdoll;
+				}
+			}
+			void                               ExitPinnedDeath()
+			{
+				if (phase != Phase::PinnedDeath) {
+					return;
+				}
+				if (!death) {
+					phase = Phase::Upright;
+				} else if (!calibrated) {
+					phase = Phase::Knocking;
+				} else {
+					phase = (takeover || age - ragdollAge >= 0.15f) ? Phase::Ragdoll : Phase::LeadIn;
+				}
+			}
 			float                              pinAt{};     // age: pinned since
 			float                              pinStill{};  // s upright and barely moving while pinned (StepPinned)
 			RE::FormID                         pinId{};     // as registered for DeadOnFeet
@@ -259,7 +344,6 @@ namespace delirium
 			bool                               haveShot{};
 			float                              burnUntil{ -1.0f }, shockUntil{ -1.0f };  // age the fire / shock stops (-1: none)
 			float                              chillUntil{ -1.0f };                        // a frost channel: freezing until then
-			float                              reelUntil{ -1.0f };  // a hard hit: staggering back on loose legs until then, then she catches herself
 			int                                flying{};            // thrown: 1 in the air, 2 coming down (Fly)
 			float                              offBalance{};        // s her balance has been off (a behaviour restarting it is off for a moment: not a fall)
 			int                                flyMode{};           // 0 windmill + pedal, 1 rolled up, 2 highFall, 3 curled up kicking
@@ -267,6 +351,7 @@ namespace delirium
 			bool                               braced{};            // thrown at something: arms out at it
 			float                              braceCheckAt{};      // age of the next look ahead
 			GroundScript                       ground;  // what she does on the ground, alive or dying (reactions/ground.h)
+			EnvState                           env;     // environment-aware reactions: walls, ledges, stairs, water (reactions/env.h)
 			RE::ActorHandle                    by;      // who hurt her last (her killer, once dead): she looks at them on the ground
 			int                                hurtPart{ -1 };  // her last wound, where her hand goes on the ground: Delirium part (-1: none)
 			V3                                 hurtAt{};        // and where on it, in its frame (m)
@@ -328,6 +413,8 @@ namespace delirium
 			int          type{ 0 };      // BlowType: its row in the reaction table
 			bool         inherited{};    // fly: she already moves (Skyrim's own knock, taken over): no velocity or tumble of ours
 			int          word{};         // a shout's words, 1-3 (its rows: stand.shout.word1-3); 0: not a shout
+			bool         fromBehind{};   // hit landed from behind her facing (backstab / flank-behind)
+			bool         sneak{};        // sneak attack (HitData::Flag::kSneakAttack)
 		};
 		// the reaction table ([Reactions]): a blow's phase, type and strength pick one rule, a base behaviour and its layers
 		enum BlowType : int { kBlowOther, kBlowMelee, kBlowArrow, kBlowSpell, kBlowBlast, kBlowStagger, kBlowKnock, kBlowShout, kBlowBump };
@@ -382,10 +469,13 @@ namespace delirium
 		void Unpin(Active& a, const char* a_why);  // dead on her feet no more: Delirium follows Skyrim's ragdoll again; under lock_
 		void StepPinned(Active& a, bool a_down, float a_dt);  // every update while pinned: down (or stuck standing): unpinned, dies as she lies; under lock_
 		// reactions/deathstyle.cpp, under lock_: how she dies on her feet (reactions/deathstyle.h)
-		void        PickDeathStyle(Active& a, int a_part);  // at the killing blow, once: from the death rows, by where it landed
+		void        PickDeathStyle(Active& a, int a_part, bool a_fromBehind = false);  // at the killing blow, once: from the death rows, by where it landed
 		const Rule* StyleRow(const Active& a, std::string& a_key) const;  // stand.lethal.<style>, if there is one: the blow's row
 		void        StartDeathStyle(Active& a, RE::Actor* a_actor, const V3& a_dir);  // after the blow's reaction, once
 		StyleStep   StepDeathStyle(Active& a, bool a_down);  // every update while pinned
+		// reactions/env.cpp, under lock_: walls, low railings, ledges, stairs/slopes and water
+		void        StepEnv(Active& a, RE::Actor* a_actor, float a_dt);
+		void        StopEnv(Active& a, bool a_keepWater = true);
 		void Fly(Active& a, RE::Actor* a_actor, const Blow& b);  // thrown: arms windmill / legs pedal or tucked in a roll, then a catch
 		bool Eligible(RE::Actor* a_target, const char* a_what, bool a_quiet) const;  // a person Delirium can take
 		bool Creature(RE::Actor* a_actor) const;  // a draugr, skeleton or falmer whose kind [Creatures] turns on
@@ -406,7 +496,6 @@ namespace delirium
 		float GroundZ(const Active& a, const float* a_at) const;
 		float BodyVelocities(const Active& a, std::array<V3, 21>& v, std::array<V3, 21>& w, std::array<bool, 21>& have) const;
 		void  SyncFromSkyrim(Active& a);
-		bool  TorqueMode(const Active& a) const;
 		float LeadShare(const Active& a) const;  // F7's lead-in: 1 at its start, 0 at its end (and after)
 		void  MapParts(Active& a);
 		void  ApplyTorques(Active& a, float a_dt);
@@ -455,6 +544,8 @@ namespace delirium
 		bool          standingLegs_{ true };  // [Test] bStandingLegs: the legs hold the body's own stance, not the animation's
 		float         carrySpeed_{ 0.0f };    // [Test] fCarrySpeed: share of her travel speed she keeps going into Delirium on the ground
 		bool          recordPoses_{ false };  // [Test] bRecordPoses: the held pose each frame while standing, for fit-test sweep STANCE_TRACK=
+		bool          trace_{ false };        // [Test] bTrace: verbose per-frame / raw-hook trace logs and dev pose/ragdoll/csv dumps
+		static inline std::atomic<bool> g_trace_{ false };
 		int           tracks_{ 0 };
 		bool          collision_{ true };
 		bool          takeOver_{ true };  // [Ragdoll] bTakeOver
@@ -479,9 +570,11 @@ namespace delirium
 		float         slumpChance_{ 0.7f };   // [Deaths] fSlumpChance: she lets go part by part (body, arms, head) before limp
 		bool          woundsOn_{ true };      // [Wounds] bWounds
 		float         legWound_{ 0.45f };     // [Wounds] fLegWound: a leg hit weakens that leg's muscles by this share
+		float         armWound_{ 0.45f };     // [Wounds] fArmWound: an arm hit weakens that arm's muscles by this share
 		float         gutWound_{ 0.3f };      // [Wounds] fGutWound: a gut hit, the spine's
 		float         maxWound_{ 0.9f };      // [Wounds] fMaxWound: the most a wound weakens
 		float         healTime_{ 120.0f };    // [Wounds] fHealTime: s a wound takes to heal
+		bool          environment_{ true };   // [Environment] bReact: walls, low railings, ledges, stairs/slopes and water
 		std::unordered_map<RE::FormID, Wounds> wounds_;  // under lock_
 		float         collapseMin_{ 0.8f }, collapseMax_{ 1.6f };  // [Deaths] fCollapseAfterMin/Max: s she fights to stay up, dying
 		std::unordered_map<std::string, Rule> rules_;  // [Reactions], over the built-in table

@@ -133,8 +133,10 @@ namespace delirium
 		{
 			if (a_ref && a_ref->Is(RE::FormType::ActorCharacter)) {
 				// trace: impacts on actors
-				logger::info("{} impact: ref {:08X} at {:.0f} {:.0f} {:.0f}, velocity {:.0f} {:.0f} {:.0f}", kProjNames[K], a_ref->GetFormID(), a_at.x, a_at.y, a_at.z,
-					a_vel.x, a_vel.y, a_vel.z);
+				if (Engine::Tracing()) {
+					logger::info("{} impact: ref {:08X} at {:.0f} {:.0f} {:.0f}, velocity {:.0f} {:.0f} {:.0f}", kProjNames[K], a_ref->GetFormID(), a_at.x, a_at.y, a_at.z,
+						a_vel.x, a_vel.y, a_vel.z);
+				}
 				const auto       now = std::chrono::steady_clock::now();
 				std::scoped_lock l(g_impactLock);
 				std::erase_if(g_impacts, [&](const Impact& i) { return now - i.when > std::chrono::seconds(2); });
@@ -271,7 +273,7 @@ namespace delirium
 			RE::BSEventNotifyControl ProcessEvent(const RE::TESHitEvent* a_event, RE::BSTEventSource<RE::TESHitEvent>*) override
 			{
 				// (its projectile is 0 in this setup: what hit is known by the source, a bow or a spell, and the impact)
-				if (a_event && a_event->target) {
+				if (Engine::Tracing() && a_event && a_event->target) {
 					// trace: every hit
 					auto* sf = RE::TESForm::LookupByID(a_event->source);
 					logger::info("hit: target {:08X} cause {:08X} source {:08X} ('{}', type {}) projectile {:08X} flags {:X}", a_event->target->GetFormID(),
@@ -352,7 +354,9 @@ namespace delirium
 					}
 					RE::NiPoint3 at, vel;
 					const bool   exact = RecentImpact(t.get(), 0.5f, at, vel, spell ? 1 : 0);
-					logger::info("  hit kind {}, impact {}", kind, exact);  // trace
+					if (Engine::Tracing()) {
+						logger::info("  hit kind {}, impact {}", kind, exact);  // trace
+					}
 					if (spell && !exact && !breath) {
 						return;  // a spell without a missile or beam: a stream, a cloak, a rune
 					}

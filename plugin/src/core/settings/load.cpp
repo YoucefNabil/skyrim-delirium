@@ -150,6 +150,7 @@ namespace delirium
 		for (const auto& s : table) {
 			settings::Read(ini, s);
 		}
+		g_trace_.store(trace_, std::memory_order_relaxed);
 		LoadReactions(ini);
 
 		// a key no setting reads is a typo or an old name: say so (settings the mod dropped, which did nothing, quietly)
@@ -213,8 +214,15 @@ namespace delirium
 			{ "stand.lethal.flop", "shot:0, headsnap" },
 			{ "death", "fight:30, stagger:30, knees:20, crawl:20" },
 			{ "death.head", "flop:60, knees:20, fight:20" },
+			{ "death.back", "knees:35, crawl:35, flop:20, stagger:10" },
 			{ "death.legs", "knees:40, crawl:40, stagger:20" },
 			{ "death.gut", "knees:40, stagger:30, crawl:15, fight:15" },
+			{ "die.fire", "shot:50, push, writhe:1, roll, amp:1.8, period:0.6, slump:0.7" },
+			{ "die.held.fire", "writhe:1, roll, amp:1.8, period:0.6, slump:0.7" },
+			{ "die.shock", "shot:30, push, shock, throes:0.8, slump:0.5, relax:95" },
+			{ "die.held.shock", "shock, throes:0.8, slump:0.5, relax:95" },
+			{ "die.frost", "shot:60, push, shiver, agony:0.3, slump:0.4, relax:45" },
+			{ "die.held.frost", "shiver, agony:0.3, slump:0.4, relax:45" },
 			{ "stand.shout.word1", "step" },
 			{ "stand.shout.word2", "step, push:2" },
 			{ "stand.shout.word3", "step, throw:9" },
@@ -272,7 +280,7 @@ namespace delirium
 	std::vector<std::string> Engine::UnknownBehaviours(const Rule& a_rule)
 	{
 		static constexpr std::string_view kKnown[]{ "shot", "flinch", "step", "none", "spin", "headsnap", "collapse", "push", "burn", "shock", "chill", "catch",
-			"throw", "foetal", "windmill", "rollup", "highfall", "thrash", "tumble", "react", "time", "writhe", "roll", "still", "amp", "period", "shiver", "clutch", "agony", "throes", "slump", "wound",
+			"throw", "foetal", "windmill", "rollup", "highfall", "thrash", "tumble", "react", "time", "writhe", "roll", "still", "amp", "period", "shiver", "clutch", "agony", "throes", "slump", "relax", "wound",
 			"fight", "stagger", "knees", "crawl", "flop" };
 		std::vector<std::string> out;
 		for (const auto& [n, v] : a_rule.layers) {

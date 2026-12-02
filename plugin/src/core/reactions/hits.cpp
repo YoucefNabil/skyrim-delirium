@@ -121,6 +121,7 @@ namespace delirium
 		b.push = arrowPush_ * scale * (1.0f + oomphPush_ * b.oomph) * Rand(1.0f, 1.17f);
 		if (hit) {
 			b.by = last.from.get();
+			b.sneak = (last.flags & static_cast<std::uint32_t>(RE::HitData::Flag::kSneakAttack)) != 0;
 		}
 		b.note = fmt::format("{:.0f} damage x{:.2f}, oomph {:.2f}", hit ? last.damage : 0.0f, scale, b.oomph);
 		if (hit && last.shout && a_kind != kArrow) {
@@ -181,6 +182,7 @@ namespace delirium
 			b.push = last.strike;
 			b.canStart = false;
 			b.melee = true;
+			b.sneak = a_hit.flags.any(RE::HitData::Flag::kSneakAttack);
 			b.type = kBlowMelee;
 			b.oomph = meleePush_ > 0.0f ? std::clamp((b.push / meleePush_ - meleeOomphFrom_) / (meleeOomphTo_ - meleeOomphFrom_), 0.0f, 1.0f) : 0.0f;
 			b.note = fmt::format("{:.0f} damage, {}{}{}", a_hit.totalDamage, a_hit.weapon ? a_hit.weapon->GetName() : "no weapon",
@@ -189,7 +191,7 @@ namespace delirium
 			return;
 		}
 		// match ProcessHitData's entry guard: ignore actors without AI process, in bleedout, or already dead on the ground
-		if (!a_target->GetActorRuntimeData().currentProcess || a_target->IsInBleedout() || (a_target->IsDead() && !DeadOnFeet(a_target))) {
+		if (!a_target->GetActorRuntimeData().currentProcess || a_target->AsActorState()->IsBleedingOut() || (a_target->IsDead() && !DeadOnFeet(a_target))) {
 			return;
 		}
 		LastHit h;
@@ -219,13 +221,15 @@ namespace delirium
 			Blast(a_target, a_hit, static_cast<RE::Explosion*>(src.get()), srcBase->As<RE::BGSExplosion>(), spellDamage, spellElement);
 		}
 		// trace: what Skyrim's hits carry, and the object it came from (a projectile, an explosion)
-		const auto by = a_hit.aggressor.get();
-		const auto  srcPos = src ? src->GetPosition() : RE::NiPoint3{};
-		logger::info("hitdata: {:08X} by {:08X} ('{}'), {:.0f} damage, stagger {:.2f}, flags {:X}, at {} ({:.0f} {:.0f} {:.0f}), dir {:.2f} {:.2f} {:.2f}; source {:08X} type {} '{}' at {:.0f} {:.0f} {:.0f}",
-			a_target->GetFormID(), by ? by->GetFormID() : 0, a_hit.weapon ? a_hit.weapon->GetName() : "", a_hit.totalDamage, a_hit.stagger, h.flags,
-			h.exact ? "on her" : "far", h.at.x, h.at.y, h.at.z, h.dir.x, h.dir.y, h.dir.z,
-			src ? src->GetFormID() : 0, srcBase ? static_cast<int>(srcBase->GetFormType()) : -1, srcBase ? srcBase->GetName() : "",
-			srcPos.x, srcPos.y, srcPos.z);
+		if (trace_) {
+			const auto by = a_hit.aggressor.get();
+			const auto srcPos = src ? src->GetPosition() : RE::NiPoint3{};
+			logger::info("hitdata: {:08X} by {:08X} ('{}'), {:.0f} damage, stagger {:.2f}, flags {:X}, at {} ({:.0f} {:.0f} {:.0f}), dir {:.2f} {:.2f} {:.2f}; source {:08X} type {} '{}' at {:.0f} {:.0f} {:.0f}",
+				a_target->GetFormID(), by ? by->GetFormID() : 0, a_hit.weapon ? a_hit.weapon->GetName() : "", a_hit.totalDamage, a_hit.stagger, h.flags,
+				h.exact ? "on her" : "far", h.at.x, h.at.y, h.at.z, h.dir.x, h.dir.y, h.dir.z,
+				src ? src->GetFormID() : 0, srcBase ? static_cast<int>(srcBase->GetFormType()) : -1, srcBase ? srcBase->GetName() : "",
+				srcPos.x, srcPos.y, srcPos.z);
+		}
 	}
 
 	void Engine::Blast(RE::Actor* a_target, const RE::HitData& a_hit, RE::Explosion* a_ex, RE::BGSExplosion* a_base, float a_spellDamage, int a_spellElement)

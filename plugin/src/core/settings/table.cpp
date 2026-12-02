@@ -63,6 +63,7 @@ namespace delirium
 			B("Test", "bFollowAnimation", followAnimation_, true, Advanced, kNone, "Follow the animation",
 				"The body holds the NPC's live animation pose (guard up, gestures) instead of a fixed stance"),
 			B("Test", "bRecordPoses", recordPoses_, false, Advanced, kHidden, "Record poses", "Dev: the held pose each frame while standing, for fit-test"),
+			B("Test", "bTrace", trace_, false, Advanced, kHidden, "Trace logs and dumps", "Dev: verbose per-frame and raw-hook logs plus pose, trace CSV and ragdoll JSON files"),
 			B("Test", "bStandingLegs", standingLegs_, true, Advanced, kHidden, "Standing legs", "Dev: the legs hold the body's own stance, not the animation's"),
 			F("Test", "fCarrySpeed", carrySpeed_, 0.0, Range(0.0, 1.0), Advanced, kHidden, "Carried speed",
 				"Dev: share of her travel speed (running, walking) she keeps going into Delirium on the ground (0 = goes in still)"),
@@ -231,11 +232,16 @@ namespace delirium
 
 			// [Wounds]
 			B("Wounds", "bWounds", woundsOn_, true, Reactions, P, "Wounds stay",
-				"A hit on a leg, the hips or the gut weakens it until it heals: she limps on a hurt leg, a second hit can take it from under her"),
+				"A hit on a leg, arm, the hips or the gut weakens it until it heals: she limps on a hurt leg, a hurt arm droops"),
 			F("Wounds", "fLegWound", legWound_, 0.45, Range(0.0, 1.0), Strength, P, "Leg wound", "A leg hit weakens that leg's muscles by this share (the hips: both legs, half)"),
+			F("Wounds", "fArmWound", armWound_, 0.45, Range(0.0, 1.0), Strength, P | D, "Arm wound", "An arm hit weakens that arm's muscles by this share"),
 			F("Wounds", "fGutWound", gutWound_, 0.3, Range(0.0, 1.0), Strength, P | D, "Gut wound", "A gut hit weakens the spine by this share: she folds over it"),
 			F("Wounds", "fMaxWound", maxWound_, 0.9, Range(0.0, 1.0), Strength, P | D, "Wound at most", "Wounds add up to this at most"),
 			F("Wounds", "fHealTime", healTime_, 120.0, Min(0.0), Timing, P, "Heal time", "Seconds a wound takes to heal"),
+
+			// [Environment]
+			B("Environment", "bReact", environment_, true, Reactions, P, "Environment reactions",
+				"Stumbling NPCs slump against walls, tip over low railings, teeter at cliff edges, roll down stairs/slopes and float in water"),
 
 			// [Reactions] (the rows themselves are read by LoadReactions)
 			F("Reactions", "fHeavyOomph", heavyOomph_, 0.5, Range(0.0, 1.01), Reactions, P | D, "Heavy from", "From this oomph a blow picks the 'heavy' rows"),

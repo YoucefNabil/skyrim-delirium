@@ -85,17 +85,10 @@ namespace delirium
 
 	float Engine::LeadShare(const Active& a) const
 	{
-		if (!a.ragdolled || a.takeover) {
-			return a.ragdolled ? 0.0f : 1.0f;
+		if (!a.IsRagdolled() || a.takeover) {
+			return a.IsRagdolled() ? 0.0f : 1.0f;
 		}
 		return std::clamp(1.0f - (a.age - a.ragdollAge) / 0.15f, 0.0f, 1.0f);
-	}
-
-	bool Engine::TorqueMode(const Active& a) const
-	{
-		// F7: Delirium leads the first 0.15 s (the push is Delirium's), then follows. Dead on her feet (pinned) it leads
-		// until she is down: Skyrim's ragdoll goes exactly where Delirium's stumble takes it
-		return a.ragdolled && !a.pinned && (a.takeover || a.age - a.ragdollAge >= 0.15f);
 	}
 
 	// which of Skyrim's bodies each Delirium part's drive lands on: the body it gives its rotation to, else its position,
@@ -433,7 +426,7 @@ namespace delirium
 			if (!a.sky.linked || !a_driver->ragdoll) {
 				return;
 			}
-			if (!a_after && TorqueMode(a)) {
+			if (!a_after && a.IsTorqueMode()) {
 				if (a.following) {
 					ApplyTorques(a, a_dt);
 					++a.drives;
@@ -447,7 +440,7 @@ namespace delirium
 			}
 			if (a_after) {
 				const auto [over, overBody] = a.sky.Reapply();
-				if (a.ragdolled && !TorqueMode(a) && a.traceN < 100) {
+				if (trace_ && a.IsRagdolled() && !a.IsTorqueMode() && a.traceN < 100) {
 					logger::info("    kf {:.3f}: Skyrim's driver changed a body's velocity by up to {:.2f} m/s ({})", a.age, over, overBody);
 				}
 				return;
@@ -477,7 +470,7 @@ namespace delirium
 			}
 			// on her feet with her bodies in Skyrim's world, and F7's first 0.15 s down (the push is Delirium's): the
 			// velocities that carry each body onto Delirium's pose in one step
-			if (a.ragdolled && a.traceN < 100) {
+			if (trace_ && a.IsRagdolled() && a.traceN < 100) {
 				const auto [miss, missBody] = a.sky.Missed();
 				logger::info("    kf {:.3f}: dt {:.4f}, bodies ended up to {:.3f} m from where the last step sent them ({})", a.age, a_dt, miss, missBody);
 			}
@@ -577,7 +570,7 @@ namespace delirium
 			}
 			const V3           j = Add({ p[0], p[1], p[2] }, Rot({ q[0], q[1], q[2], q[3] }, a.anchor[0]));
 			const RE::NiPoint3 want = a.origin + RE::NiPoint3(j.x, j.y, j.z) / kUnit;
-			if (a.knockQueued) {
+			if (a.HasKnock()) {
 				// ragdolled, Skyrim turns the skeleton root back and forth every frame: COM takes its rotation from our
 				// pelvis instead, so nothing below it (spine, arms, fingers, hair, armour) depends on the root's heading
 				const RE::NiMatrix3 pelvis = ToMat(Mul({ q[0], q[1], q[2], q[3] }, rig_[0].offset));

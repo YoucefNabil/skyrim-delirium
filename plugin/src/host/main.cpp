@@ -634,7 +634,7 @@ namespace
 }
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 0, 1, 0, 0 },
+	.Version = REL::Version{ 2, 4, 0, 0 },
 	.Name = "SkyrimDelirium"sv,
 	.Author = "Youcef"sv,
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary)

@@ -54,12 +54,8 @@ namespace delirium
 		if (dl.nm_msg_send(a.agent, a.world) < 0) {
 			logger::error("  high fall: {}", LastError());
 		}
-		a.flying = 1;
 		a.flyMode = 2;
-		a.ledgeFall = true;
-		a.flyAt = a.age;
-		a.braced = false;
-		a.braceCheckAt = a.age + 0.1f;
+		a.EnterAirborne(true);
 		a.ground.downFor = writheTime_ + writheAdd_ * std::clamp(drop / 10.0f, 0.0f, 1.0f);
 		a.ground.oomph = std::clamp(drop / 10.0f, 0.0f, 1.0f);
 		a.ground.element = -1;

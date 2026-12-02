@@ -201,6 +201,9 @@ namespace delirium
 			return;
 		}
 		std::scoped_lock l(lock_);  // the menu calls this on the render thread
+		if (has("Test.bTrace")) {
+			g_trace_.store(trace_, std::memory_order_relaxed);
+		}
 		if (has("Hits.iMaxSteps")) {
 			dl.nm_set_task_param("NMShot_Standing", "*", "shotMaxSteps", static_cast<float>(maxSteps_));
 		}
@@ -218,6 +221,19 @@ namespace delirium
 		skip_.clear();
 		g_skip = 0;
 		wounds_.clear();
+		noFallBody_.clear();
+		releasedAt_.clear();
+		channelTick_.clear();
+		{
+			std::scoped_lock bl(bumpLock_);
+			bumpAt_.clear();
+		}
+		{
+			std::scoped_lock ml(meetLock_);
+			struckAt_.clear();
+			lookedAt_.clear();
+			busyAt_.clear();
+		}
 	}
 
 	void Engine::Shutdown()
@@ -250,7 +266,7 @@ namespace delirium
 		for (auto& p : active_) {
 			if (p->actor.get().get() == a_actor) {
 				// fallen and not yet settled: Delirium owns the body, Skyrim must not start its get-up
-				return p->knockQueued;
+				return p->HasKnock();
 			}
 		}
 		return false;

@@ -22,6 +22,7 @@ namespace delirium
 		b("Test.bAutoRelease", autoRelease_);
 		b("Test.bFollowAnimation", followAnimation_);
 		b("Test.bRecordPoses", recordPoses_);
+		b("Test.bTrace", trace_);
 		b("Test.bStandingLegs", standingLegs_);
 		f("Test.fCarrySpeed", carrySpeed_);
 		b("Collision.bWorldCollision", collision_);
@@ -57,9 +58,11 @@ namespace delirium
 		f("Deaths.fSlumpChance", slumpChance_);
 		b("Wounds.bWounds", woundsOn_);
 		f("Wounds.fLegWound", legWound_);
+		f("Wounds.fArmWound", armWound_);
 		f("Wounds.fGutWound", gutWound_);
 		f("Wounds.fMaxWound", maxWound_);
 		f("Wounds.fHealTime", healTime_);
+		b("Environment.bReact", environment_);
 		f("Reactions.fHeavyOomph", heavyOomph_);
 		b("Arrows.bShotReaction", arrows_);
 		f("Arrows.fPush", arrowPush_);

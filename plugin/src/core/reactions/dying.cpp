@@ -48,6 +48,67 @@ namespace delirium
 			a_actor->KillImpl(a_attacker, a_damage, a_sendEvent, a_ragdollInstant);
 			t_ourKill = nullptr;
 		}
+
+		struct KillingHit
+		{
+			int         part{};
+			float       hp[3]{};
+			bool        havePoint{};
+			bool        melee{};
+			float       strikePush{};
+			V3          dir{};
+			bool        haveDir{};
+			const char* source{ "random upper" };
+		};
+
+		template <class NearestFn>
+		KillingHit ResolveKillingHit(NmAgent* a_agent, const RE::NiPoint3& a_origin, RE::Actor* a_actor, float a_maxAge, NearestFn&& a_nearest)
+		{
+			KillingHit out;
+			out.part = kUpperParts[std::uniform_int_distribution<int>(0, 5)(Rng())];
+			if (a_actor) {
+				LastHit last;
+				if (RecentHit(a_actor->GetFormID(), a_maxAge, last)) {
+					if (last.exact) {
+						const RE::NiPoint3 h = (last.at - a_origin) * kUnit;
+						out.hp[0] = h.x;
+						out.hp[1] = h.y;
+						out.hp[2] = h.z;
+						out.part = a_nearest(out.hp);
+						out.havePoint = true;
+						out.source = "where the blow landed";
+					}
+					if (last.strike > 0.0f) {
+						out.dir = { last.strikeDir.x, last.strikeDir.y, last.strikeDir.z };
+						out.strikePush = last.strike;
+						out.haveDir = true;
+						out.melee = true;
+					} else if (last.dir.Length() > 1e-3f) {
+						out.dir = { last.dir.x, last.dir.y, last.dir.z };
+						out.haveDir = true;
+					}
+				}
+				RE::NiPoint3 at, vel;
+				if (!out.havePoint && RecentImpact(a_actor, a_maxAge, at, vel) && vel.Length() > 1.0f) {
+					const RE::NiPoint3 h = (at - a_origin) * kUnit;
+					out.hp[0] = h.x;
+					out.hp[1] = h.y;
+					out.hp[2] = h.z;
+					out.part = a_nearest(out.hp);
+					out.havePoint = true;
+					out.source = "where it went in";
+					if (!out.melee) {
+						out.dir = { vel.x, vel.y, vel.z };
+						out.haveDir = true;
+					}
+				}
+			}
+			if (!out.havePoint) {
+				float hq[4]{};
+				dl.nm_agent_get_part_transform(a_agent, out.part, out.hp, hq);
+			}
+			return out;
+		}
 	}
 
 	bool DeadOnFeet(const RE::Actor* a_actor)
@@ -83,7 +144,7 @@ namespace delirium
 			}
 			if (act) {
 				// down, thrown or dying already: she dies as it plays (update.cpp), only without a canned death animation
-				pin = !(act->knockQueued || act->death || act->flying > 0 || act->takeover || act->pinned);
+				pin = act->phase == Active::Phase::Upright && !act->death;
 			} else {
 				// people on their feet only: one already in a ragdoll (knocked down, paralysed) dies as she lies
 				if (!Eligible(a_actor, "killing blow", false)) {
@@ -100,10 +161,7 @@ namespace delirium
 				act = active_.back().get();
 			}
 			if (pin) {
-				act->pinned = true;
-				act->pinAt = act->age;
-				act->pinStill = 0.0f;
-				act->pinId = id;
+				act->EnterPinnedDeath(id);
 				SetPinned(id, true);
 			}
 			logger::info("{:08X}: killing blow ({:.0f} damage, by {:08X}): dies now{}", id, a_damage, a_attacker ? a_attacker->GetFormID() : 0,
@@ -136,7 +194,7 @@ namespace delirium
 	{
 		std::scoped_lock l(lock_);
 		for (auto& p : active_) {
-			if (p->actor.get().get() == a_actor && p->pinned && !p->heldDeath) {
+			if (p->actor.get().get() == a_actor && p->IsPinned() && !p->heldDeath) {
 				p->heldDeath = true;
 				StartShot(*p, a_actor, a_killer);
 			}
@@ -156,75 +214,42 @@ namespace delirium
 			const float h = a_actor->GetAngleZ();
 			dir = { -std::sin(h), -std::cos(h), 0.0f };  // from the front
 		}
-		int        part = kUpperParts[std::uniform_int_distribution<int>(0, 5)(g_rng)];
-		float      hp[3]{}, hq[4]{};
-		bool       havePoint = false;
-		float      strikePush = 0.0f;
-		const bool meleeHit = [&] {
-			LastHit last;
-			if (RecentHit(a_actor->GetFormID(), 0.5f, last)) {
-				if (last.exact) {
-					const RE::NiPoint3 h = (last.at - a.origin) * kUnit;
-					hp[0] = h.x;
-					hp[1] = h.y;
-					hp[2] = h.z;
-					part = NearestPart(a, hp);
-					havePoint = true;
-				}
-				if (last.strike > 0.0f) {
-					dir = { last.strikeDir.x, last.strikeDir.y, last.strikeDir.z };
-					strikePush = last.strike;
-					return true;
-				}
-				if (last.dir.Length() > 1e-3f) {
-					dir = { last.dir.x, last.dir.y, last.dir.z };
-				}
-			}
-			RE::NiPoint3 at, vel;
-			if (!havePoint && RecentImpact(a_actor, 0.5f, at, vel) && vel.Length() > 1.0f) {
-				const RE::NiPoint3 h = (at - a.origin) * kUnit;
-				hp[0] = h.x;
-				hp[1] = h.y;
-				hp[2] = h.z;
-				part = NearestPart(a, hp);
-				havePoint = true;
-				dir = { vel.x, vel.y, vel.z };
-			}
-			return false;
-		}();
-		if (!havePoint) {
-			dl.nm_agent_get_part_transform(a.agent, part, hp, hq);
+		const KillingHit hit = ResolveKillingHit(a.agent, a.origin, a_actor, 0.5f, [&](const float* p) { return NearestPart(a, p); });
+		if (hit.haveDir) {
+			dir = hit.dir;
 		}
 		const float ln = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
 		const float d[3]{ ln > 1e-4f ? dir.x / ln : 0.0f, ln > 1e-4f ? dir.y / ln : 1.0f, ln > 1e-4f ? dir.z / ln : 0.0f };
-		NoteHurt(a, part, hp);
-		PickDeathStyle(a, part);
+		const float hd = a_actor->GetAngleZ();
+		const bool  fromBehind = (d[0] * std::sin(hd) + d[1] * std::cos(hd)) > 0.45f;
+		NoteHurt(a, hit.part, hit.hp);
+		PickDeathStyle(a, hit.part, fromBehind);
 		std::string key;
 		const Rule* row = StyleRow(a, key);
 		if (!row) {
 			row = FindRule({ "stand.lethal" }, key);
 		}
 		const bool collapse = !row || row->Has("collapse");
-		if (dl.nm_agent_task_shot(a.agent, a.world, meleeHit ? "MELEE" : nullptr, part, hp, d, row ? row->Value("shot", kHeldHealth) : kHeldHealth) < 0) {
+		if (dl.nm_agent_task_shot(a.agent, a.world, hit.melee ? "MELEE" : nullptr, hit.part, hit.hp, d, row ? row->Value("shot", kHeldHealth) : kHeldHealth) < 0) {
 			logger::error("  shot task: {}", LastError());
 		} else {
-			if (strikePush > 0.0f) {
-				const float want = (row ? row->Value("push", 1.0f) : 1.0f) * std::min(strikePush, meleeMaxPush_);
-				AddPush(a, hp, { d[0], d[1], d[2] }, want, pelvisShare_);
+			if (hit.strikePush > 0.0f) {
+				const float want = (row ? row->Value("push", 1.0f) : 1.0f) * std::min(hit.strikePush, meleeMaxPush_);
+				AddPush(a, hit.hp, { d[0], d[1], d[2] }, want, pelvisShare_);
 			}
 			a.collapseAt = collapse ? a.age + Rand(collapseMin_, collapseMax_) : -1.0f;
 			logger::info("{:08X}: dying on her feet: shot task on {} ({}) [{}], collapsing in {:.1f} s", a_actor->GetFormID(),
-				rig_[static_cast<std::size_t>(part)].name, havePoint ? "exact hit" : "random upper", key, a.collapseAt - a.age);
+				rig_[static_cast<std::size_t>(hit.part)].name, hit.havePoint ? "exact hit" : "random upper", key, a.collapseAt - a.age);
 			StartDeathStyle(a, a_actor, { d[0], d[1], 0.0f });
 		}
 	}
 
 	void Engine::Unpin(Active& a, const char* a_why)
 	{
-		if (!a.pinned) {
+		if (!a.IsPinned()) {
 			return;
 		}
-		a.pinned = false;
+		a.ExitPinnedDeath();
 		SetPinned(a.pinId, false);
 		logger::info("{:08X}: dead on her feet no more ({}), {:.1f} s pinned: Delirium follows Skyrim's ragdoll", a.pinId, a_why,
 			a.age - a.pinAt);
@@ -298,9 +323,9 @@ namespace delirium
 			}
 		}
 		if (a_held) {
-			// stop any standing-death style behaviours (kneel, crawl, lean, headLook) so their external forces never leak
-			// into Skyrim's Havok ragdoll after unpin
-			for (const char* m : { "kneel", "learnedCrawl", "leanInDirection", "headLook" }) {
+			// stop any standing-death style / environment behaviours so their forces never leak into Skyrim's ragdoll
+			StopEnv(a, true);
+			for (const char* m : { "kneel", "learnedCrawl", "staggerFall", "smartFall", "leanInDirection", "headLook" }) {
 				dl.nm_msg_begin(a.agent, m);
 				dl.nm_msg_set_bool(a.agent, "start", 0);
 				dl.nm_msg_send(a.agent, a.world);
@@ -336,24 +361,13 @@ namespace delirium
 			const float l = std::sqrt(dir.x * dir.x + dir.y * dir.y);
 			dir = { dir.x / l, dir.y / l, 0.0f };
 		}
-		// hit somewhere on the upper body: spine1-3, neck or a clavicle
-		constexpr std::array<int, 6> kHitParts{ 8, 9, 10, 11, 13, 17 };
-		int part = kHitParts[std::uniform_int_distribution<int>(0, 5)(g_rng)];
-		float hp[3]{}, hq[4]{};
-		dl.nm_agent_get_part_transform(a.agent, part, hp, hq);
-		// killed by an arrow: where it went in and the way it flew
-		if (auto self = a.actor.get()) {
-			RE::NiPoint3 at, vel;
-			if (RecentImpact(self.get(), 1.5f, at, vel) && vel.Length() > 1.0f) {
-				const RE::NiPoint3 h = (at - a.origin) * kUnit;
-				hp[0] = h.x;
-				hp[1] = h.y;
-				hp[2] = h.z;
-				part = NearestPart(a, hp);
-				from = fmt::format("{}, where it went in", from);
-			}
+		// hit somewhere on the upper body unless her last weapon hit or projectile impact gave the exact point
+		auto             self = a.actor.get();
+		const KillingHit hit = ResolveKillingHit(a.agent, a.origin, self.get(), 1.5f, [&](const float* p) { return NearestPart(a, p); });
+		if (hit.havePoint) {
+			from = fmt::format("{}, {}", from, hit.source);
 		}
-		NoteHurt(a, part, hp);  // her hand goes there on the ground
+		NoteHurt(a, hit.part, hit.hp);  // her hand goes there on the ground
 		const float push = deathPush_ * (rule.Has("push") ? rule.Value("push", 1.0f) : 0.0f);
 		if (push > 0.0f && (dir.x != 0.0f || dir.y != 0.0f)) {
 			float       comp[3]{}, comv[3]{};
@@ -362,7 +376,7 @@ namespace delirium
 			const V3    perp{ comv[0] - dir.x * along, comv[1] - dir.y * along, 0.0f };
 			const float sp = std::max(push * Rand(0.8f, 1.2f), along);  // running away from him: she keeps it
 			const V3    shift{ dir.x * sp + perp.x * 0.3f - comv[0], dir.y * sp + perp.y * 0.3f - comv[1], 0.0f };
-			if (a.ragdolled || a.takeover) {
+			if (a.IsRagdolled() || a.takeover) {
 				a.kicks.push_back({ -1, shift, {} });
 				a.speedCap = deathMaxSpeed_;
 			} else {
@@ -377,10 +391,10 @@ namespace delirium
 		// reaches for the wound and her muscles fade over the fall
 		if (rule.base == "shot") {
 			const float health = rule.Value("shot", dyingHealth_);
-			if (dl.nm_agent_task_shot(a.agent, a.world, nullptr, part, hp, d, health) < 0) {
+			if (dl.nm_agent_task_shot(a.agent, a.world, nullptr, hit.part, hit.hp, d, health) < 0) {
 				logger::error("  shot task: {}", LastError());
 			} else {
-				logger::info("  dying: shot task at health {:.0f} on part {}, hit from {}", health, part, from);
+				logger::info("  dying: shot task at health {:.0f} on part {}, hit from {}", health, hit.part, from);
 			}
 		}
 		// now and then the arms go out to break the fall (the shot only catches it at full health)

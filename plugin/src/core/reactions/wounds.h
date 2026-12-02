@@ -15,26 +15,30 @@ namespace delirium
 {
 	enum class WoundSite : std::uint8_t
 	{
-		None,  // above the waist: no lasting weakness
+		None,  // upper chest / neck / head: no lasting limb weakness
 		LegL,
 		LegR,
 		Hips,
 		Gut,
+		ArmL,
+		ArmR,
 	};
 
-	// Delirium's parts: 0 pelvis, 1-3 left thigh / shin / foot, 4-6 right, 7-8 the lower spine
+	// Delirium's parts: 0 pelvis, 1-3 left thigh / shin / foot, 4-6 right, 7-8 lower spine, 13-16 left arm, 17-20 right arm
 	constexpr WoundSite SiteOf(int a_part)
 	{
 		return a_part == 0                  ? WoundSite::Hips :
 		       a_part >= 1 && a_part <= 3   ? WoundSite::LegL :
 		       a_part >= 4 && a_part <= 6   ? WoundSite::LegR :
 		       a_part == 7 || a_part == 8   ? WoundSite::Gut :
+		       a_part >= 13 && a_part <= 16 ? WoundSite::ArmL :
+		       a_part >= 17 && a_part <= 20 ? WoundSite::ArmR :
 		                                      WoundSite::None;
 	}
 
 	struct Wounds
 	{
-		float legL{}, legR{}, gut{};  // how hurt (0..1) when last hit
+		float legL{}, legR{}, gut{}, armL{}, armR{};  // how hurt (0..1) when last hit
 		int   part{ -1 };             // the last wound: its Delirium part
 		V3    local{};                // and where on it, in the part's frame (m)
 		std::chrono::steady_clock::time_point at{};

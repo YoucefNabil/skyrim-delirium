@@ -20,6 +20,8 @@ namespace delirium
 		Foetal,  // curled up
 		Still,   // lying still with her muscles on (alive: until Skyrim's get-up)
 		Clutch,  // hurt: a hand on her wound, looking at whoever did it, legs drawn up and pushing (injuredOnGround)
+		Shock,   // a corpse: convulsing from lightning before slumping / limp
+		Freeze,  // a corpse: curled up shivering from frost before stiff limp
 		Limp,    // a corpse: every muscle lets go
 		Spasm,   // a corpse: her legs twitch and kick (electrocute on the legs only), the rest loose
 		Slump,   // a corpse: these parts let go, the others hold on a little (bodyRelax by mask)
@@ -32,6 +34,7 @@ namespace delirium
 		float       amp{ -1.0f }, period{ -1.0f }, stiffness{ -1.0f };  // a writhe's size, s per cycle, muscles; a spasm's kick (m/s)
 		float       relax{ -1.0f };  // Limp: how loose (bodyRelax relaxation, -1: plain)
 		bool        dying{};         // a corpse's: weak muscles, heavy damping
+		bool        roll{};          // Writhe: roll over (burning)
 		bool        shock{}, shiver{};  // electrocute on top: the current still in her, or the cold's shiver
 		bool        stop{ true };    // stops what played before (false: a spasm or slump goes on from the last one)
 		int         part{ -1 };      // Clutch: the wounded Delirium part (-1: her belly)

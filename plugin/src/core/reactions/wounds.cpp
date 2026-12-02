@@ -26,10 +26,13 @@ namespace delirium
 		w.legL *= k;
 		w.legR *= k;
 		w.gut *= k;
+		w.armL *= k;
+		w.armR *= k;
 		w.at = std::chrono::steady_clock::now();
 		w.part = a.hurtPart;
 		w.local = a.hurtAt;
 		const float leg = legWound_ * a_amount;
+		const float arm = armWound_ * a_amount;
 		switch (site) {
 		case WoundSite::LegL:
 			w.legL = std::min(maxWound_, w.legL + leg);
@@ -44,11 +47,17 @@ namespace delirium
 		case WoundSite::Gut:
 			w.gut = std::min(maxWound_, w.gut + gutWound_ * a_amount);
 			break;
+		case WoundSite::ArmL:
+			w.armL = std::min(maxWound_, w.armL + arm);
+			break;
+		case WoundSite::ArmR:
+			w.armR = std::min(maxWound_, w.armR + arm);
+			break;
 		case WoundSite::None:
 			break;
 		}
 		if (site != WoundSite::None) {
-			a_how += fmt::format(", wounded (legs {:.2f} / {:.2f}, gut {:.2f})", w.legL, w.legR, w.gut);
+			a_how += fmt::format(", wounded (legs {:.2f}/{:.2f}, arms {:.2f}/{:.2f}, gut {:.2f})", w.legL, w.legR, w.armL, w.armR, w.gut);
 		}
 	}
 
@@ -84,5 +93,7 @@ namespace delirium
 		injure("ll", w.legL * k);
 		injure("lr", w.legR * k);
 		injure("us", w.gut * k);
+		injure("ul", w.armL * k);
+		injure("ur", w.armR * k);
 	}
 }

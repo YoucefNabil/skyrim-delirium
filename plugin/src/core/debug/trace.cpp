@@ -34,8 +34,11 @@ namespace delirium
 	// to the pelvis, and how many limbs turned back against their last frame's turn (shaking)
 	void Engine::Trace(Active& a, RE::Actor* a_actor, const char*)
 	{
+		if (!trace_) {
+			return;
+		}
 		auto* root3d = a_actor->Get3D(false);
-		if (!root3d || !a.knockQueued || a.traceN >= 100 || (a.ragdolled && a.age - a.ragdollAge > 1.0f)) {
+		if (!root3d || !a.HasKnock() || a.traceN >= 100 || (a.IsRagdolled() && a.age - a.ragdollAge > 1.0f)) {
 			return;
 		}
 		std::function<RE::NiTransform(RE::NiAVObject*)> world = [&](RE::NiAVObject* n) -> RE::NiTransform {
@@ -65,7 +68,7 @@ namespace delirium
 				}
 				f << ",COM_x,COM_y,COM_z\n";
 			}
-			f << fmt::format("{:.4f},{},{}", a.age, TorqueMode(a) ? 1 : 0, a.physSteps - a.trSteps);
+			f << fmt::format("{:.4f},{},{}", a.age, a.IsTorqueMode() ? 1 : 0, a.physSteps - a.trSteps);
 			for (std::size_t i = 0; i < 21; ++i) {
 				const auto& p = bone[i].translate;
 				f << fmt::format(",{:.4f},{:.4f},{:.4f}", p.x * kUnit, p.y * kUnit, p.z * kUnit);
@@ -108,7 +111,7 @@ namespace delirium
 					backs += rig_[i].name;
 				}
 			}
-			const char* phase = !a.ragdolled ? "ours" : TorqueMode(a) ? (a.following ? "torque" : "torque-wait") : "lead";
+			const char* phase = !a.IsRagdolled() ? "ours" : a.IsTorqueMode() ? (a.following ? "torque" : "torque-wait") : "lead";
 			float       comSpeed = -1.0f;
 			for (auto& b : a.sky.bodies) {
 				if (b.node == a.com) {
@@ -118,7 +121,7 @@ namespace delirium
 			}
 			const bool pelvisBack = pelvisMove.Dot(a.trPelvisMove) < 0.0f;
 			float      off = 0;
-			if (a.haveWritten && !TorqueMode(a)) {
+			if (a.haveWritten && !a.IsTorqueMode()) {
 				for (std::size_t i = 0; i < 21; ++i) {
 					if (a.ref[i]) {
 						off = std::max(off, (bone[i].translate - a.written[i].translate).Length() * kUnit);
@@ -143,7 +146,7 @@ namespace delirium
 	// each body's rotation in its Delirium part (rig offset * Skyrim's mapping) and the limits. One file per new set of limits.
 	void Engine::DumpRagdoll(const Active& a, RE::Actor* a_actor)
 	{
-		if (!a.sky.driver || !a.sky.driver->ragdoll || ragdollDumps_.size() >= 12) {
+		if (!trace_ || !a.sky.driver || !a.sky.driver->ragdoll || ragdollDumps_.size() >= 12) {
 			return;
 		}
 		const auto body = [&](RE::hkpEntity* e) -> const BodyLink* {

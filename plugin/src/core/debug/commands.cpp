@@ -22,6 +22,7 @@ namespace delirium
 	//   throw <hex thrown> <hex target> [force]  stand the first NPC before the second, Skyrim's push into her (15), log what their bodies did
 	//   nodes <hex formid>       log every node of that NPC's 3D with its address (Cheat Engine breakpoints)
 	//   show on|off              her meshes read the finished pose (default) / the live bones (before/after check)
+	//   trace on|off             verbose per-frame / raw-hook trace logs and dev pose/trace/ragdoll files (default off)
 	//   status                   log what is active
 	//   settings reload|save|defaults   SkyrimDelirium.ini again / the live settings into it / every preset setting at default
 	//   preset load|save <name>  Presets\<name>.ini
@@ -268,6 +269,10 @@ namespace delirium
 				// her meshes read the finished pose (on, the default) or the live bones (off: as before body/show.cpp)
 				show_ = w[1] != "off";
 				logger::info("show: her meshes read {}", show_ ? "the finished pose" : "the live bones");
+			} else if (w[0] == "trace" && w.size() >= 2) {
+				trace_ = w[1] != "off";
+				g_trace_.store(trace_, std::memory_order_relaxed);
+				logger::info("trace: {}", trace_ ? "on" : "off");
 			} else if (w[0] == "nodes" && w.size() >= 2) {
 				// every node of that NPC's 3D with its address (for Cheat Engine write breakpoints on world, +0x7C)
 				if (auto* a = actor(1); a && a->Get3D(false)) {
@@ -290,7 +295,7 @@ namespace delirium
 				logger::info("status: ready {}, {} active", ready_, active_.size());
 				for (const auto& a : active_) {
 					auto act = a->actor.get();
-					logger::info("  {:08X}: age {:.1f} s, knocked {}, in ragdoll {}", act ? act->GetFormID() : 0, a->age, a->knockQueued,
+					logger::info("  {:08X}: age {:.1f} s, phase {}, in ragdoll {}", act ? act->GetFormID() : 0, a->age, Active::PhaseName(a->phase),
 						act && act->IsInRagdollState());
 				}
 			} else if (w[0] == "settings" && w.size() >= 2) {
