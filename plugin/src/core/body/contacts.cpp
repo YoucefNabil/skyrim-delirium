@@ -21,10 +21,12 @@ namespace delirium::world
 		constexpr std::size_t kMost = 128;  // touches kept between two Touches calls
 		constexpr float       kLeast = 0.3f;  // m/s towards each other below which a contact is resting, not a touch
 
-		std::mutex         g_touchLock;  // g_touches: Havok's threads and whoever takes them
-		std::vector<Touch> g_touches;
-		std::atomic<int>   g_pending{ 0 };
-		std::atomic<std::uint32_t> g_heard{ 0 }, g_moving{ 0 }, g_kept{ 0 };  // trace: callbacks, those against a moving body, touches kept
+		std::mutex                    g_touchLock;  // g_touches: Havok's threads and whoever takes them
+		std::vector<Touch>            g_touches;
+		alignas(64) std::atomic<int>  g_pending{ 0 };
+		alignas(64) std::atomic<std::uint32_t> g_heard{ 0 };
+		alignas(64) std::atomic<std::uint32_t> g_moving{ 0 };
+		alignas(64) std::atomic<std::uint32_t> g_kept{ 0 };  // trace: callbacks, those against a moving body, touches kept
 
 		RE::NiPoint3 P(const RE::hkVector4& a_v)
 		{
@@ -78,7 +80,10 @@ namespace delirium::world
 			void ContactPointCallback(const RE::hkpContactPointEvent& a_event) override
 			{
 				// the event names the body this listener hangs on (the world's own listeners get kSourceWorld)
-				g_heard.fetch_add(1, std::memory_order_relaxed);
+				const bool tracing = Engine::Tracing();
+				if (tracing) {
+					g_heard.fetch_add(1, std::memory_order_relaxed);
+				}
 				const auto src = std::to_underlying(a_event.source);
 				if (src > 1 || !a_event.contactPoint) {
 					return;
@@ -88,7 +93,19 @@ namespace delirium::world
 				if (!mine || !other || other->motion.type == RE::hkpMotion::MotionType::kFixed) {
 					return;  // the ground and the walls: no news
 				}
-				g_moving.fetch_add(1, std::memory_order_relaxed);
+				// only biped/ragdoll bodies can trigger BodyHit; reject clutter, props, weapons, controllers before math/locks
+				const auto otherLayer = other->collidable.GetCollisionLayer();
+				if (otherLayer != RE::COL_LAYER::kBiped && otherLayer != RE::COL_LAYER::kBipedNoCC && otherLayer != RE::COL_LAYER::kDeadBip) {
+					return;
+				}
+				// same ragdoll's own bodies share a non-zero systemGroup: skip before VelocityAt / FindCollidableRef
+				const auto mg = mine->collidable.broadPhaseHandle.collisionFilterInfo.GetSystemGroup();
+				if (mg != 0 && mg == other->collidable.broadPhaseHandle.collisionFilterInfo.GetSystemGroup()) {
+					return;
+				}
+				if (tracing) {
+					g_moving.fetch_add(1, std::memory_order_relaxed);
+				}
 				const auto at = P(a_event.contactPoint->position);
 				// Havok's contact normal points from body B to body A; here: from the other body to hers
 				const auto n = P(a_event.contactPoint->separatingNormal) * (src == 0 ? 1.0f : -1.0f);
@@ -100,8 +117,8 @@ namespace delirium::world
 				}
 				const auto* ref = RE::TESHavokUtilities::FindCollidableRef(*other->GetCollidable());
 				const auto  by = ref ? ref->GetFormID() : RE::FormID{};
-				if (by == who_) {
-					return;  // her own bodies against each other
+				if (!by || by == who_) {
+					return;  // non-actor or her own bodies against each other
 				}
 				std::scoped_lock l(g_touchLock);
 				// one touch per pair between two takes: the hardest
@@ -114,7 +131,7 @@ namespace delirium::world
 					return;
 				}
 				g_kept.fetch_add(1, std::memory_order_relaxed);
-				g_touches.push_back({ who_, by, other->collidable.GetCollisionLayer(), at, vel, closing, theirs.Dot(n) });
+				g_touches.push_back({ who_, by, otherLayer, at, vel, closing, theirs.Dot(n) });
 				g_pending.store(static_cast<int>(g_touches.size()), std::memory_order_relaxed);
 			}
 

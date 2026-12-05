@@ -41,27 +41,31 @@ namespace delirium
 		// the world it replaces, and in WriteBones that is Skyrim's fresh animated pose, never drawn: motion vectors would
 		// point from a pose that was never on screen (in a stagger, far from ours).
 		// Put back the world each node was drawn with last frame, then remember this frame's.
-		void KeepPrevious(RE::NiAVObject* a_root, std::unordered_map<RE::NiAVObject*, RE::NiTransform>& a_drawn)
+		void KeepPrevious(RE::NiAVObject* a_root, std::unordered_map<RE::NiAVObject*, RE::NiTransform>& a_drawn,
+			std::unordered_map<RE::NiAVObject*, RE::NiTransform>& a_scratch, std::vector<RE::NiAVObject*>& a_stack)
 		{
-			std::unordered_map<RE::NiAVObject*, RE::NiTransform> now;
-			now.reserve(a_drawn.size() + 16);
-			std::vector<RE::NiAVObject*> stack{ a_root };
-			while (!stack.empty()) {
-				auto* n = stack.back();
-				stack.pop_back();
+			a_scratch.clear();
+			if (a_scratch.bucket_count() < a_drawn.size() + 16) {
+				a_scratch.reserve(a_drawn.size() + 16);
+			}
+			a_stack.clear();
+			a_stack.push_back(a_root);
+			while (!a_stack.empty()) {
+				auto* n = a_stack.back();
+				a_stack.pop_back();
 				if (const auto it = a_drawn.find(n); it != a_drawn.end()) {
 					n->previousWorld = it->second;
 				}
-				now.emplace(n, n->world);
+				a_scratch.emplace(n, n->world);
 				if (auto* node = n->AsNode()) {
 					for (auto& c : node->GetChildren()) {
 						if (c) {
-							stack.push_back(c.get());
+							a_stack.push_back(c.get());
 						}
 					}
 				}
 			}
-			a_drawn = std::move(now);
+			a_drawn.swap(a_scratch);
 		}
 	}
 
@@ -81,12 +85,16 @@ namespace delirium
 
 	void Engine::AfterRootMove(RE::Actor* a_actor)
 	{
-		std::scoped_lock l(lock_);
-		for (auto& p : active_) {
-			auto& a = *p;
-			if (!a.HasKnock() || a.actor.get().get() != a_actor) {
-				continue;
-			}
+		auto act = FindActive(a_actor);
+		if (!act) {
+			return;
+		}
+		std::scoped_lock al(act->mtx);
+		auto&            a = *act;
+		if (a.released || !a.HasKnock()) {
+			return;
+		}
+		{
 			auto* top = a_actor->Get3D(false);
 			if (!top || !Same3D(a, a_actor)) {
 				return;  // a new 3D: our bones are the old one's (AfterAnimation lets her go)
@@ -256,22 +264,26 @@ namespace delirium
 		if (g_count.load(std::memory_order_relaxed) == 0) {
 			return;
 		}
-		std::scoped_lock l(lock_);
-		for (std::size_t i = 0; i < active_.size(); ++i) {
-			auto& a = *active_[i];
-			if (a.actor.get().get() != a_actor) {
-				continue;
-			}
+		auto act = FindActive(a_actor);
+		if (!act) {
+			return;
+		}
+		std::scoped_lock al(act->mtx);
+		auto&            a = *act;
+		if (a.released) {
+			return;
+		}
+		{
 			if (!a_actor->Get3D(false) || a_actor->IsDisabled()) {
-				Release(i, "actor gone");
+				ReleaseActive(a, "actor gone");
 				return;
 			}
 			if (!Same3D(a, a_actor)) {
-				Release(i, "her 3D was replaced (a script: outfit, disable / enable, a scene)");
+				ReleaseActive(a, "her 3D was replaced (a script: outfit, disable / enable, a scene)");
 				return;
 			}
 			if (a.death && !a_actor->IsDead()) {
-				Release(i, "alive again");
+				ReleaseActive(a, "alive again");
 				return;
 			}
 			if (a_actor->IsDead() && !a.death) {
@@ -380,11 +392,7 @@ namespace delirium
 				const float        dx = at.x - a.colCenter.x, dy = at.y - a.colCenter.y;
 				if (std::isfinite(at.x + at.y + at.z) &&
 					(dx * dx + dy * dy > 0.16f * colRadius_ * colRadius_ || std::abs(at.z - a.colCenter.z) > 0.4f * colHeight_)) {
-					if (auto* w = dl.nm_world_create()) {
-						dl.nm_world_destroy(a.world);
-						a.world = w;
-						AddWorld(a, a_actor, at, true);
-					}
+					AddWorld(a, a_actor, at, true);
 				}
 			}
 			const bool  fallen = dl.nm_agent_has_fallen(a.agent) != 0;
@@ -624,23 +632,23 @@ namespace delirium
 			if (a.blendingOut) {
 				a.blend -= dt / kBlendOut;
 				if (a.blend <= 0.0f) {
-					Release(i, "recovered");
+					ReleaseActive(a, "recovered");
 					return;
 				}
 			}
 			// one body, Skyrim's ragdoll: once it lies still Skyrim takes over (corpse, or its own get-up)
 			if (autoRelease_ && a.settled > (a.death ? 1.0f : 0.15f)) {
-				Release(i, a.death ? "settled: the corpse is Skyrim's ragdoll already" : "settled: Skyrim's ragdoll gets up by itself");
+				ReleaseActive(a, a.death ? "settled: the corpse is Skyrim's ragdoll already" : "settled: Skyrim's ragdoll gets up by itself");
 				return;
 			}
 			// a corpse that never lies still (wedged, or under the ground) would be driven for good: Skyrim's ragdoll
 			// is already running underneath, so hand it over as it is
 			if (autoRelease_ && a.death && a.deadFor > kCorpseHold) {
-				Release(i, "corpse held for 30 s: Skyrim's ragdoll takes it");
+				ReleaseActive(a, "corpse held for 30 s: Skyrim's ragdoll takes it");
 				return;
 			}
 			if (autoRelease_ && a.keRising >= kRunawaySeconds) {
-				Release(i, "energy kept growing while down: Skyrim's ragdoll takes over");
+				ReleaseActive(a, "energy kept growing while down: Skyrim's ragdoll takes over");
 				return;
 			}
 			// the frame Skyrim switches to its ragdoll has no pose copy at all (and we only learn that a frame later):
@@ -663,13 +671,13 @@ namespace delirium
 			// knocked down in Delirium but Skyrim's ragdoll never came, or is over (a save loaded, a get-up we missed): let go
 			a.noRagdoll = a.HasKnock() && !a_actor->IsInRagdollState() ? a.noRagdoll + dt : 0.0f;
 			if (a.noRagdoll > 3.0f) {
-				Release(i, "not in Skyrim's ragdoll state for 3 s");
+				ReleaseActive(a, "not in Skyrim's ragdoll state for 3 s");
 				return;
 			}
 			if (a.IsRagdolled()) {
 				const auto ks = a_actor->AsActorState()->GetKnockState();
 				if (ks == RE::KNOCK_STATE_ENUM::kQueued || ks == RE::KNOCK_STATE_ENUM::kGetUp) {
-					Release(i, "Skyrim started its get-up");
+					ReleaseActive(a, "Skyrim started its get-up");
 				}
 			}
 			return;
@@ -678,30 +686,32 @@ namespace delirium
 
 	void Engine::AfterPose(RE::Actor* a_actor, bool a_postPhysics)
 	{
-		std::scoped_lock l(lock_);
-		for (auto& p : active_) {
-			if (p->actor.get().get() == a_actor) {
-				++p->copies;
-			}
+		auto act = FindActive(a_actor);
+		if (!act) {
+			return;
 		}
-		AfterPoseImpl(a_actor, a_postPhysics);
+		std::scoped_lock al(act->mtx);
+		auto&            a = *act;
+		if (a.released) {
+			return;
+		}
+		++a.copies;
+		AfterPoseImpl(a, a_actor, a_postPhysics);
 		// the skeleton's top node as it gets drawn: SmoothRoot turns it from here on the next pose copy
-		for (auto& p : active_) {
-			if (auto* top = a_actor->Get3D(false); top && p->actor.get().get() == a_actor && Same3D(*p, a_actor)) {
-				if (!p->haveDrawnRoot || !p->HasKnock()) {
-					// upright the top node is Skyrim's; ragdolled SmoothRoot keeps this up to date
-					p->drawnRootQ = FromMat(top->world.rotate);
-					p->drawnRootT = top->world.translate;
-					p->drawnAge = p->age;
-					p->haveDrawnRoot = true;
-				}
-				// COM as this pose copy left it (ours or Skyrim's ragdoll pose): AfterRootMove holds it there
-				p->comWorld = p->com->world;
-				p->haveCom = p->HasKnock() && !p->IsTorqueMode();
-				if (trace_ && p->haveCom && p->IsRagdolled() && p->traceN < 100) {
-					logger::info("    copy {:.3f} {}: COM {:.1f} {:.1f} {:.1f}, top {:.1f} {:.1f} {:.1f}", p->age, a_postPhysics ? "post" : "pre ", p->comWorld.translate.x,
-						p->comWorld.translate.y, p->comWorld.translate.z, top->world.translate.x, top->world.translate.y, top->world.translate.z);
-				}
+		if (auto* top = a_actor->Get3D(false); top && Same3D(a, a_actor)) {
+			if (!a.haveDrawnRoot || !a.HasKnock()) {
+				// upright the top node is Skyrim's; ragdolled SmoothRoot keeps this up to date
+				a.drawnRootQ = FromMat(top->world.rotate);
+				a.drawnRootT = top->world.translate;
+				a.drawnAge = a.age;
+				a.haveDrawnRoot = true;
+			}
+			// COM as this pose copy left it (ours or Skyrim's ragdoll pose): AfterRootMove holds it there
+			a.comWorld = a.com->world;
+			a.haveCom = a.HasKnock() && !a.IsTorqueMode();
+			if (trace_ && a.haveCom && a.IsRagdolled() && a.traceN < 100) {
+				logger::info("    copy {:.3f} {}: COM {:.1f} {:.1f} {:.1f}, top {:.1f} {:.1f} {:.1f}", a.age, a_postPhysics ? "post" : "pre ", a.comWorld.translate.x,
+					a.comWorld.translate.y, a.comWorld.translate.z, top->world.translate.x, top->world.translate.y, top->world.translate.z);
 			}
 		}
 	}
@@ -712,45 +722,47 @@ namespace delirium
 	void Engine::RefreshBones(Active& a)
 	{
 		auto* top = a.com->parent;
-		std::vector<RE::NiAVObject*> order;
-		auto add = [&](RE::NiAVObject* n) {
+		if (a.refreshOrder.empty()) {
+			auto&                        order = a.refreshOrder;
 			std::vector<RE::NiAVObject*> chain;
-			for (; n && n != top; n = n->parent) {
-				chain.push_back(n);
-			}
-			if (n != top) {
-				return;  // not below NPC COM's parent
-			}
-			for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-				if (std::find(order.begin(), order.end(), *it) == order.end()) {
-					order.push_back(*it);  // parents always come before their children
+			auto add = [&](RE::NiAVObject* n) {
+				chain.clear();
+				for (; n && n != top; n = n->parent) {
+					chain.push_back(n);
 				}
+				if (n != top) {
+					return;  // not below NPC COM's parent
+				}
+				for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+					if (std::find(order.begin(), order.end(), *it) == order.end()) {
+						order.push_back(*it);  // parents always come before their children
+					}
+				}
+			};
+			add(a.com);
+			for (std::size_t i = 0; i < a.ref.size(); ++i) {
+				add(a.ref[i]);
+				add(a.ja[i]);
+				add(a.jb[i]);
 			}
-		};
-		add(a.com);
-		for (std::size_t i = 0; i < a.ref.size(); ++i) {
-			add(a.ref[i]);
-			add(a.ja[i]);
-			add(a.jb[i]);
-		}
-		for (const auto& b : a.sky.bodies) {
-			add(b.node);
+			for (const auto& b : a.sky.bodies) {
+				add(b.node);
+			}
 		}
 		if (top->parent) {
 			top->world = top->parent->world * top->local;
 		}
-		for (auto* n : order) {
+		for (auto* n : a.refreshOrder) {
 			n->world = n->parent->world * n->local;
 		}
 	}
 
-	void Engine::AfterPoseImpl(RE::Actor* a_actor, bool a_postPhysics)
+	void Engine::AfterPoseImpl(Active& a, RE::Actor* a_actor, bool a_postPhysics)
 	{
-		for (auto& p : active_) {
-			auto& a = *p;
-			if (a.actor.get().get() != a_actor || !a_actor->Get3D(false) || !Same3D(a, a_actor)) {
-				continue;
-			}
+		if (!a_actor->Get3D(false) || !Same3D(a, a_actor)) {
+			return;
+		}
+		{
 			++a.poses;
 			// Skyrim's animated pose in world space (the bone locals are fresh from the graph), then Delirium's bones over it
 			RefreshBones(a);
@@ -768,6 +780,7 @@ namespace delirium
 				// on her feet with her bodies in Skyrim's world ([Bodies]): from here they follow Delirium's pose
 				// (DriveRagdoll), so other bodies meet her where she is drawn, not where her animation would have her
 				LinkBodies(a, a_actor);
+				a.linkedAge = a.age;
 				logger::info("{:08X}: on her feet with {} bodies in Skyrim's world: they follow Delirium's pose", a_actor->GetFormID(), a.sky.bodies.size());
 			}
 			if (a.IsTorqueMode()) {
@@ -833,7 +846,7 @@ namespace delirium
 			a.limbBlend = a.IsRagdolled() ? LeadShare(a) : 1.0f;
 			WriteBones(a);
 			a.limbBlend = 1.0f;
-			KeepPrevious(a_actor->Get3D(false), a.drawnWorld);
+			KeepPrevious(a_actor->Get3D(false), a.drawnWorld, a.drawnScratch, a.nodeStack);
 			if (show_) {
 				Show(a, a_actor->Get3D(false));  // her meshes draw this finished pose (body/show.cpp)
 			} else {

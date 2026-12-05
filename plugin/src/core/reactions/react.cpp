@@ -12,11 +12,14 @@ namespace delirium
 		if (!Eligible(a_target, a_blow.what, !a_blow.shot)) {
 			return;
 		}
-		std::scoped_lock l(lock_);
-		Active*          act = nullptr;
-		for (auto& p : active_) {
-			if (p->actor.get().get() == a_target) {
-				act = p.get();
+		std::scoped_lock                       l(lock_);
+		std::unique_lock<std::recursive_mutex> al;
+		auto                                   act = FindActive(a_target);
+		if (act) {
+			al = std::unique_lock(act->mtx);
+			if (act->released) {
+				act.reset();
+				al.unlock();
 			}
 		}
 		if (act && act->IsDown()) {
@@ -30,17 +33,17 @@ namespace delirium
 			if (a_target->IsInRagdollState()) {
 				using K = RE::KNOCK_STATE_ENUM;
 				const auto ks = a_target->AsActorState()->GetKnockState();
-				const bool letGo = releasedAt_.contains(a_target->GetFormID());
+				bool       letGo = false;
+				{
+					std::scoped_lock sl(skipLock_);
+					letGo = releasedAt_.contains(a_target->GetFormID());
+				}
 				if (letGo && !a_target->IsDead() && ks != K::kNormal && ks != K::kQueued && ks != K::kGetUp &&
 					a_target->AsActorValueOwner()->GetActorValue(RE::ActorValue::kParalysis) <= 0.0f) {
-					std::erase_if(skip_, [&](const RE::ActorHandle& h) {
-						auto x = h.get();
-						return !x || x.get() == a_target;
-					});
-					g_skip = static_cast<int>(skip_.size());
+					UnmarkSkipped(a_target->GetFormID());
 					logger::info("{:08X}: {} while lying in Skyrim's ragdoll (knock state {}): taken back", a_target->GetFormID(), a_blow.what, static_cast<int>(ks));
-					if (Activate(a_target, true)) {
-						DownHit(*active_.back(), a_target, a_blow);
+					if (auto taken = Activate(a_target, al, true)) {
+						DownHit(*taken, a_target, a_blow);
 					}
 					return;
 				}
@@ -61,7 +64,7 @@ namespace delirium
 			if (Hunched(a_target)) {
 				const bool  held = DeadOnFeet(a_target);
 				std::string key;
-				const Rule& rule = PickRule("stand", a_blow, held, key);
+				const Rule  rule = PickRule("stand", a_blow, held, key);
 				const bool  thrown = rule.Has("throw") && rule.Value("throw", 6.0f) > 0.0f && (a_blow.type != kBlowShout || a_blow.knocks);
 				const bool  down = held || a_blow.knocks || a_blow.type == kBlowKnock || thrown || a_blow.fly.x != 0.0f || a_blow.fly.y != 0.0f || a_blow.fly.z != 0.0f;
 				if (!down) {
@@ -69,10 +72,10 @@ namespace delirium
 					return;
 				}
 			}
-			if (!Activate(a_target)) {
+			act = Activate(a_target, al, false, false, a_blow.type != kBlowBump);
+			if (!act) {
 				return;
 			}
-			act = active_.back().get();
 		}
 		ReactOn(*act, a_target, a_blow);
 	}
@@ -152,7 +155,7 @@ namespace delirium
 		if (held) {
 			// how she dies on her feet, by where it landed (and whether from behind / backstab): its own killing-blow row if it has one
 			PickDeathStyle(a, part, fromBehind);
-			if (const Rule* s = StyleRow(a, key)) {
+			if (auto s = StyleRow(a, key)) {
 				rule = *s;
 			}
 		}
@@ -299,7 +302,7 @@ namespace delirium
 		// a body on the ground takes less than one on its feet: no stance to knock out ([Reactions] downhit push)
 		std::string     key = "(none)";
 		static const Rule kDefault = ParseRule("react, push:0.6");
-		const Rule*     found = FindRule({ std::string("downhit.") + TypeName(b.type), "downhit" }, key);
+		auto            found = FindRule({ std::string("downhit.") + TypeName(b.type), "downhit" }, key);
 		const Rule&     rule = found ? *found : kDefault;
 		const float     cap = b.melee ? meleeMaxPush_ : hitMaxPush_;
 		const float     push = std::min(b.push, cap) * rule.Value("push", 1.0f);
@@ -403,12 +406,8 @@ namespace delirium
 		}
 		keys.push_back("fly");
 		Rule rule;
-		for (const auto& k : keys) {
-			if (auto it = rules_.find(k); it != rules_.end()) {
-				rule = it->second;
-				key = k;
-				break;
-			}
+		if (auto found = FindRule(keys, key)) {
+			rule = std::move(*found);
 		}
 		{
 			const Rule e = ElementRule(b.element);

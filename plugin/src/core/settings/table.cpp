@@ -129,9 +129,11 @@ namespace delirium
 			B("Bodies", "bCollide", bodies_, true, Reactions, P, "Bodies collide",
 				"NPCs' bodies are in Skyrim's physics world while they stand: a thrown or falling body stops against them, and a body "
 				"that hits one hard enough is a blow on them (the stand.bump row), from a ragdoll or from an NPC Delirium has stumbling"),
+			B("Bodies", "bRagdollCollide", ragdollCollide_, false, Advanced, P, "Ragdolls collide with each other",
+				"Knocked-down and dead bodies collide and stack with each other in Havok (off by default: ragdoll pileups can drop FPS in small spaces)"),
 			F("Bodies", "fSpeed", bodySpeed_, 2.5, Min(0.0), Strength, P | D, "Body strikes from",
 				"A ragdolled body is a blow on a standing NPC from this speed against them, m/s"),
-			F("Bodies", "fStumbleSpeed", stumbleSpeed_, 0.8, Min(0.0), Strength, P | D, "Stumble strikes from",
+			F("Bodies", "fStumbleSpeed", stumbleSpeed_, 1.2, Min(0.0), Strength, P | D, "Stumble strikes from",
 				"The same for an NPC Delirium has on their feet (a stagger into someone); they are pushed back as hard"),
 			F("Bodies", "fPush", bodyPush_, 12.0, Min(0.0), Strength, P, "Body push", "Push per m/s the body comes at them, N s"),
 			F("Bodies", "fMaxPush", bodyMaxPush_, 160.0, Min(0.0), Strength, P, "Body push at most", "A body's push at most, N s"),
@@ -205,6 +207,10 @@ namespace delirium
 			F("Collision", "fRadius", colRadius_, 600.0, kAny, Advanced, kNone, "Around the NPC", "How far around the NPC to take the world, game units (70 = 1 m)"),
 			F("Collision", "fHeight", colHeight_, 300.0, kAny, Advanced, kNone, "Above and below", "How far up and down, game units"),
 			I("Collision", "iMaxTriangles", colMaxTris_, 40000, Min(1000.0), Advanced, kNone, "Triangles at most", "The most world triangles taken (performance)"),
+
+			// [Performance]
+			I("Performance", "iMaxActive", maxActive_, 6, Range(1.0, 32.0), Advanced, kNone, "Active NPCs at most",
+				"Most NPCs simulated by Delirium at once (direct hits and deaths take priority over body-bump cascades)"),
 
 			// [Deaths]
 			B("Deaths", "bNoKillMoves", noKillMoves_, true, Reactions, P | kRestart, "No killmoves",

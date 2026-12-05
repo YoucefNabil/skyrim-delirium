@@ -146,8 +146,14 @@ namespace delirium
 	// each body's rotation in its Delirium part (rig offset * Skyrim's mapping) and the limits. One file per new set of limits.
 	void Engine::DumpRagdoll(const Active& a, RE::Actor* a_actor)
 	{
-		if (!trace_ || !a.sky.driver || !a.sky.driver->ragdoll || ragdollDumps_.size() >= 12) {
+		if (!trace_ || !a.sky.driver || !a.sky.driver->ragdoll) {
 			return;
+		}
+		{
+			std::scoped_lock dlk(dumpLock_);
+			if (ragdollDumps_.size() >= 12) {
+				return;
+			}
 		}
 		const auto body = [&](RE::hkpEntity* e) -> const BodyLink* {
 			for (const auto& b : a.sky.bodies) {
@@ -194,8 +200,11 @@ namespace delirium
 			js += fmt::format("{}\n  {{{},\"child\":{},\"parent\":{},\"frame_child\":{},\"frame_parent\":{}}}", js.empty() ? "" : ",", lim,
 				side(body(ci->entities[0])), side(body(ci->entities[1])), fa, fb);
 		}
-		if (!ragdollDumps_.insert(sig).second) {
-			return;
+		{
+			std::scoped_lock dlk(dumpLock_);
+			if (ragdollDumps_.size() >= 12 || !ragdollDumps_.insert(sig).second) {
+				return;
+			}
 		}
 		const auto* base = a_actor->GetActorBase();
 		const auto  name = fmt::format("SkyrimDelirium_ragdoll_{:08X}.json", a_actor->GetFormID());

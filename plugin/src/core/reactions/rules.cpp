@@ -50,7 +50,7 @@ namespace delirium
 		return r;
 	}
 
-	const Engine::Rule& Engine::PickRule(const char* a_phase, const Blow& a_blow, bool a_lethal, std::string& a_key) const
+	Engine::Rule Engine::PickRule(const char* a_phase, const Blow& a_blow, bool a_lethal, std::string& a_key) const
 	{
 		// the most exact row there is: phase.type.strength, phase.strength, phase.type, phase. A shout's strength is its
 		// words (word1-3), not light / heavy
@@ -69,26 +69,35 @@ namespace delirium
 		}
 		tries.push_back(p + "." + type);
 		tries.push_back(p);
-		for (const auto& k : tries) {
+		{
+			std::shared_lock rl(rulesLock_);
+			for (const auto& k : tries) {
+				if (auto it = rules_.find(k); it != rules_.end()) {
+					a_key = k;
+					return it->second;
+				}
+			}
+		}
+		static const Rule kFallbackStep = ParseRule("step");
+		a_key = "(none: step)";
+		return kFallbackStep;
+	}
+
+	std::optional<Engine::Rule> Engine::FindRule(std::span<const std::string> a_keys, std::string& a_key) const
+	{
+		std::shared_lock rl(rulesLock_);
+		for (const auto& k : a_keys) {
 			if (auto it = rules_.find(k); it != rules_.end()) {
 				a_key = k;
 				return it->second;
 			}
 		}
-		static const Rule kStep = ParseRule("step");
-		a_key = "(none: step)";
-		return kStep;
+		return std::nullopt;
 	}
 
-	const Engine::Rule* Engine::FindRule(std::initializer_list<std::string> a_keys, std::string& a_key) const
+	std::optional<Engine::Rule> Engine::FindRule(std::initializer_list<std::string> a_keys, std::string& a_key) const
 	{
-		for (const auto& k : a_keys) {
-			if (auto it = rules_.find(k); it != rules_.end()) {
-				a_key = k;
-				return &it->second;
-			}
-		}
-		return nullptr;
+		return FindRule(std::span<const std::string>(a_keys.begin(), a_keys.size()), a_key);
 	}
 
 	const char* Engine::TypeName(int a_type)
@@ -135,6 +144,7 @@ namespace delirium
 	{
 		const char* n = a_element == kFire ? "fire" : a_element == kShock ? "shock" : a_element == kFrost ? "frost" : nullptr;
 		if (n) {
+			std::shared_lock rl(rulesLock_);
 			if (auto it = rules_.find(n); it != rules_.end()) {
 				return it->second;
 			}

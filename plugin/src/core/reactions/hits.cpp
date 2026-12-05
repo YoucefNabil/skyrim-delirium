@@ -67,13 +67,12 @@ namespace delirium
 				return;
 			}
 			std::scoped_lock l(lock_);
-			for (auto& a : active_) {
-				if (a->actor.get().get() == a_target) {
-					if (!a->death) {
-						Channel(*a, a_target, a_vel, a_kind);
-					}
-					return;
+			if (auto act = FindActive(a_target)) {
+				std::scoped_lock al(act->mtx);
+				if (!act->released && !act->death) {
+					Channel(*act, a_target, a_vel, a_kind);
 				}
+				return;
 			}
 			if (a_target->IsInRagdollState()) {
 				return;
@@ -96,8 +95,9 @@ namespace delirium
 				logger::info("{:08X}: {} channel brings her in ({:.0f} % a second)", a_target->GetFormID(), what, perSecond * 100.0f);
 			}
 			channelTick_.erase(a_target->GetFormID());
-			if (Activate(a_target)) {
-				Channel(*active_.back(), a_target, a_vel, a_kind);
+			std::unique_lock<std::recursive_mutex> al;
+			if (auto act = Activate(a_target, al)) {
+				Channel(*act, a_target, a_vel, a_kind);
 			}
 			return;
 		}

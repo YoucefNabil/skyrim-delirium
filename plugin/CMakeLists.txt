@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SkyrimDelirium VERSION 2.4.0 LANGUAGES CXX)
+project(SkyrimDelirium VERSION 2.5.0 LANGUAGES CXX)
 
 # C++23 + dynamic CRT to match CommonLibSSE-NG (vcpkg triplet x64-windows-static-md).
 set(CMAKE_CXX_STANDARD 23)

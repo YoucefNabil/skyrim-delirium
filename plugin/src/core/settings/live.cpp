@@ -10,7 +10,7 @@ namespace delirium
 		for (const auto& row : SettingsTable()) {
 			s.values.push_back(settings::Text(row));
 		}
-		std::scoped_lock l(lock_);
+		std::shared_lock rl(rulesLock_);
 		for (const auto& [k, r] : rules_) {
 			s.rows[k] = r.text;
 		}
@@ -118,7 +118,9 @@ namespace delirium
 	void Engine::SetRow(const std::string& a_key, const std::string& a_text)
 	{
 		std::scoped_lock l(lock_);
-		rules_[a_key] = ParseRule(a_text);
+		Rule             parsed = ParseRule(a_text);
+		std::unique_lock wl(rulesLock_);
+		rules_[a_key] = std::move(parsed);
 	}
 
 	bool Engine::IsBuiltInRow(const std::string& a_key, const char** a_text)
@@ -137,7 +139,10 @@ namespace delirium
 	void Engine::ResetRow(const std::string& a_key)
 	{
 		std::scoped_lock l(lock_);
-		if (const char* text{}; IsBuiltInRow(a_key, &text)) {
+		const char*      text{};
+		const bool       builtIn = IsBuiltInRow(a_key, &text);
+		std::unique_lock wl(rulesLock_);
+		if (builtIn) {
 			rules_[a_key] = ParseRule(text);
 		} else {
 			rules_.erase(a_key);
@@ -148,7 +153,7 @@ namespace delirium
 	{
 		std::vector<std::pair<std::string, std::string>> out;
 		{
-			std::scoped_lock l(lock_);
+			std::shared_lock rl(rulesLock_);
 			for (const auto& [k, r] : rules_) {
 				out.emplace_back(k, r.text);
 			}

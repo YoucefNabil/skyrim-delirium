@@ -13,13 +13,15 @@ namespace delirium
 {
 	namespace
 	{
-		constexpr float kNear = 250.0f;  // game units between the two actors: worth looking at their bodies
-		// a standing NPC's bodies are in Skyrim's world only while someone Delirium has is this near (a body thrown at
-		// 15 m/s is still two looks away), and until this long after: everyone else is exactly as Skyrim has them
-		constexpr float kReach = 1000.0f;  // game units
-		constexpr auto  kCalm = std::chrono::seconds(3);
-		constexpr float kMostOverlap = 0.05f;  // m another's capsule may be inside one of her parts: deeper, it is thinned
-		                                       // (seen: a capsule 0.3 m inside her threw her arm out at 9 m/s)
+		constexpr float       kNear = 250.0f;         // game units between the two actors: worth looking at their bodies
+		// a standing NPC's bodies are in Skyrim's world only while someone Delirium has is this near (matches [Collision]
+		// fRadius), and until this long after: everyone else is exactly as Skyrim has them
+		constexpr float       kReach = 600.0f;        // game units (~8.6 m)
+		constexpr std::size_t kMaxWorldBodies = 8;    // max standing NPCs with ragdolls added to Havok simultaneously
+		constexpr auto        kCalm = std::chrono::seconds(3);
+		constexpr float       kLinkSettle = 0.1f;     // s after upright LinkBodies before her bodies can trigger BodyHit
+		constexpr float       kMostOverlap = 0.05f;   // m another's capsule may be inside one of her parts: deeper, it is thinned
+		                                              // (seen: a capsule 0.3 m inside her threw her arm out at 9 m/s)
 
 		V3 Pt(const float* p) { return { p[0], p[1], p[2] }; }
 		float Dot(const V3& a, const V3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
@@ -58,13 +60,21 @@ namespace delirium
 		}
 	}
 
-	bool Engine::Upright(RE::Actor* a_actor)
+	bool Engine::Upright(RE::Actor* a_actor, bool* a_settled)
 	{
-		if (g_count.load(std::memory_order_relaxed) == 0) {
+		auto act = FindActive(a_actor);
+		if (!act) {
 			return false;
 		}
-		std::scoped_lock l(lock_);
-		return std::ranges::any_of(active_, [&](const auto& a) { return a->actor.get().get() == a_actor && a->IsUpright(); });
+		std::scoped_lock al(act->mtx);
+		if (act->released || !act->IsUpright()) {
+			return false;
+		}
+		if (a_settled) {
+			// skip artificial DriveToTargets snap velocity in the first ~6 frames right after upright LinkBodies
+			*a_settled = !act->sky.linked || act->age - act->linkedAge >= kLinkSettle;
+		}
+		return true;
 	}
 
 	bool Engine::Busy(const RE::NiPoint3& a_at, float a_within)
@@ -72,93 +82,97 @@ namespace delirium
 		if (g_count.load(std::memory_order_relaxed) == 0) {
 			return false;
 		}
-		std::scoped_lock l(lock_);
-		return std::ranges::any_of(active_, [&](const auto& a) {
+		std::shared_lock rl(activeMapLock_);
+		for (const auto& [id, a] : activeById_) {
 			const auto p = a->actor.get();
-			return p && p->GetPosition().GetDistance(a_at) <= a_within;
-		});
+			if (p && p->GetPosition().GetDistance(a_at) <= a_within) {
+				return true;
+			}
+		}
+		return false;
 	}
 
-	void Engine::Others(RE::Actor* a_actor, bool a_upright)
+	void Engine::Others(const std::shared_ptr<Active>& a_act, RE::Actor* a_actor, bool a_upright)
 	{
-		if (g_count.load(std::memory_order_relaxed) == 0) {
+		if (!a_act) {
 			return;
 		}
 		// 11 floats each (nm_agent_set_others): the ends, radius, velocity, and 1: gives way like a body (the overlap is
-		// shared; anyone on their feet), 0: solid (Skyrim's ragdoll carries it, a corpse). Skyrim's world first, outside
-		// lock_ (their graphs' locks)
+		// shared; anyone on their feet), 0: solid (Skyrim's ragdoll carries it, a corpse). Lightweight proxy capsules
+		// (1 standing pillar when upright, 1-2 bone capsules when seated/crouched) avoid locking Havok graphs and keep
+		// solver contact counts small.
 		std::vector<float> caps;
 		if (a_upright && bodies_) {
 			const auto put = [&](const world::Capsule& c, float a_body) {
 				caps.insert(caps.end(), { c.a.x, c.a.y, c.a.z, c.b.x, c.b.y, c.b.z, c.radius, c.vel.x, c.vel.y, c.vel.z, a_body });
 			};
+			const auto myPos = a_actor->GetPosition();
 			for (const auto& h : world::Added()) {
 				const auto t = h.get();
-				if (!t || t.get() == a_actor || !t->Get3D(false) || t->IsDisabled() || t->GetPosition().GetDistance(a_actor->GetPosition()) > kNear) {
+				if (!t || t.get() == a_actor || !t->Get3D(false) || t->IsDisabled() || t->GetPosition().GetDistance(myPos) > kNear) {
 					continue;
 				}
 				const float body = (t->IsDead() || t->IsInRagdollState()) && !DeadOnFeet(t.get()) ? 0.0f : 1.0f;
-				for (const auto& c : world::Capsules(t.get())) {
+				for (const auto& c : world::Proxy(t.get())) {
 					put(c, body);
 				}
 			}
-			// the player: Skyrim moves them and nothing of hers can, so solid. Their ragdoll when it is in the world
-			// (knocked down), else the volume they stand in
+			// the player: Skyrim moves them and nothing of hers can, so solid (1 standing pillar, or bone proxy if down/seated)
 			if (auto* pc = RE::PlayerCharacter::GetSingleton();
-				pc && pc->Get3D(false) && !pc->IsOnMount() && pc->GetPosition().GetDistance(a_actor->GetPosition()) <= kNear) {
-				const auto ragdoll = world::Capsules(pc);
-				for (const auto& c : ragdoll) {
+				pc && pc->Get3D(false) && !pc->IsOnMount() && pc->GetPosition().GetDistance(myPos) <= kNear) {
+				for (const auto& c : world::Proxy(pc)) {
 					put(c, 0.0f);
 				}
-				if (ragdoll.empty()) {
-					put(world::Standing(pc), 0.0f);
-				}
 			}
 		}
-		std::scoped_lock l(lock_);
-		for (auto& p : active_) {
-			auto& a = *p;
-			if (a.actor.get().get() != a_actor) {
-				continue;
-			}
-			if (a.IsDown()) {
-				caps.clear();  // she went down since
-			}
-			// into her physics frame (metres from her origin), and none deeper than kMostOverlap inside her as she is now
-			std::array<float, 21 * 11> mine{};
-			const int                  parts = caps.empty() ? 0 : std::min(dl.nm_agent_get_capsules(a.agent, mine.data(), 21), 21);
-			for (std::size_t k = 0; k + 10 < caps.size(); k += 11) {
-				float* o = caps.data() + k;
-				for (int i = 0; i < 2; ++i) {
-					o[i * 3] -= a.origin.x * kUnit;
-					o[i * 3 + 1] -= a.origin.y * kUnit;
-					o[i * 3 + 2] -= a.origin.z * kUnit;
-				}
-				float deep = 0.0f;
-				for (int i = 0; i < parts; ++i) {
-					const float* m = mine.data() + i * 11;
-					deep = std::max(deep, m[6] + o[6] - SegDist(Pt(m), Pt(m + 3), Pt(o), Pt(o + 3)));
-				}
-				if (deep > kMostOverlap) {
-					o[6] = std::max(0.02f, o[6] - (deep - kMostOverlap));
-				}
-			}
-			const int n = static_cast<int>(caps.size() / 11);
-			if (n != a.others) {
-				logger::info("{:08X}: {} bodies of others near her in her physics (were {})", a_actor->GetFormID(), n, a.others);
-			}
-			if (n > 0 || a.others > 0) {
-				dl.nm_agent_set_others(a.agent, caps.data(), n);
-			}
-			a.others = n;
+		std::scoped_lock al(a_act->mtx);
+		auto&            a = *a_act;
+		if (a.released) {
 			return;
 		}
+		if (a.IsDown()) {
+			caps.clear();  // she went down since
+		}
+		// into her physics frame (metres from her origin), and none deeper than kMostOverlap inside her as she is now
+		std::array<float, 21 * 11> mine{};
+		const int                  parts = caps.empty() ? 0 : std::min(dl.nm_agent_get_capsules(a.agent, mine.data(), 21), 21);
+		for (std::size_t k = 0; k + 10 < caps.size(); k += 11) {
+			float* o = caps.data() + k;
+			for (int i = 0; i < 2; ++i) {
+				o[i * 3] -= a.origin.x * kUnit;
+				o[i * 3 + 1] -= a.origin.y * kUnit;
+				o[i * 3 + 2] -= a.origin.z * kUnit;
+			}
+			float deep = 0.0f;
+			for (int i = 0; i < parts; ++i) {
+				const float* m = mine.data() + i * 11;
+				deep = std::max(deep, m[6] + o[6] - SegDist(Pt(m), Pt(m + 3), Pt(o), Pt(o + 3)));
+			}
+			if (deep > kMostOverlap) {
+				o[6] = std::max(0.02f, o[6] - (deep - kMostOverlap));
+			}
+		}
+		const int n = static_cast<int>(caps.size() / 11);
+		if (trace_ && n != a.others) {
+			logger::info("{:08X}: {} bodies of others near her in her physics (were {})", a_actor->GetFormID(), n, a.others);
+		}
+		if (n > 0 || a.others > 0) {
+			dl.nm_agent_set_others(a.agent, caps.data(), n);
+		}
+		a.others = n;
 	}
 
 	void Engine::Meet(RE::Actor* a_actor)
 	{
-		const bool upright = !a_actor->IsPlayerRef() && Upright(a_actor);
-		Others(a_actor, upright);
+		auto act = a_actor->IsPlayerRef() ? nullptr : FindActive(a_actor);
+		bool upright = false;
+		if (act) {
+			std::scoped_lock al(act->mtx);
+			upright = !act->released && act->IsUpright();
+		}
+		if (act) {
+			Others(act, a_actor, upright);
+		}
 		if (!bodies_) {
 			// switched off: everything back as Skyrim had it, once
 			if (world::Changed() && !leaving_.exchange(true)) {
@@ -173,8 +187,25 @@ namespace delirium
 			return;
 		}
 		Touched();
+		// lock-free fast path: when nobody is active in Delirium and no standing ragdolls are in Havok, do zero work
+		const bool anyActive = g_count.load(std::memory_order_relaxed) != 0;
+		const bool anyAdded = world::HasAdded();
+		if (!anyActive && !anyAdded) {
+			return;
+		}
 		const bool down = a_actor->IsInRagdollState() && !upright;  // dead on her feet: Skyrim's ragdoll, but Delirium has her up
 		if (down || !Stands(a_actor)) {
+			// if we had attached Ears to her while she stood, detach them once she ragdolls/dies so Havok stops firing on her
+			if (anyAdded) {
+				const auto h = a_actor->CreateRefHandle();
+				if (world::ClaimDetach(h)) {
+					g_tasks->AddTask([h]() {
+						if (const auto a = h.get()) {
+							world::Detach(a.get());
+						}
+					});
+				}
+			}
 			return;
 		}
 		// her bodies are looked at twice a second, each NPC on her own clock
@@ -190,8 +221,8 @@ namespace delirium
 				std::erase_if(lookedAt_, [&](const auto& p) { return now - p.second > std::chrono::seconds(10); });
 			}
 		}
-		const bool in = !world::Bodies(a_actor).at.empty();
-		const bool busy = Busy(a_actor->GetPosition(), kReach);  // herself too, when Delirium has her
+		const bool in = world::InWorld(a_actor);
+		const bool busy = anyActive && Busy(a_actor->GetPosition(), kReach);  // herself too, when Delirium has her
 		bool       calm = false;
 		{
 			const auto       now = std::chrono::steady_clock::now();
@@ -205,23 +236,30 @@ namespace delirium
 		}
 		if (in) {
 			// nobody of Delirium's near her any more: the bodies we put in go out again, and she is Skyrim's alone
-			if (calm && std::ranges::contains(world::Added(), a_actor->CreateRefHandle())) {
-				g_tasks->AddTask([h = a_actor->CreateRefHandle()]() {
-					if (const auto a = h.get(); a && Stands(a.get()) && !Engine::Get().Upright(a.get())) {
-						world::Remove(a.get());
-					}
-				});
+			if (calm) {
+				const auto h = a_actor->CreateRefHandle();
+				if (world::IsAdded(h)) {
+					g_tasks->AddTask([h]() {
+						if (const auto a = h.get(); a && Stands(a.get()) && !Engine::Get().Upright(a.get())) {
+							world::Remove(a.get());
+						}
+					});
+				}
 			}
 			return;
 		}
+		if (!busy || world::AddedCount() >= kMaxWorldBodies) {
+			return;
+		}
 		auto* race = a_actor->GetRace();
-		if (!busy || !race || !(race->HasKeywordString("ActorTypeNPC") || Creature(a_actor)) || a_actor->IsOnMount()) {
+		if (!race || !(race->HasKeywordString("ActorTypeNPC") || Creature(a_actor)) || a_actor->IsOnMount()) {
 			return;
 		}
 		// she stands near a Delirium body with her own bodies out of the world: in they go
 		g_tasks->AddTask([h = a_actor->CreateRefHandle()]() {
-			if (const auto a = h.get(); a && Engine::Get().bodies_ && Stands(a.get())) {
-				world::Collide();
+			auto& e = Engine::Get();
+			if (const auto a = h.get(); a && e.bodies_ && Stands(a.get()) && world::AddedCount() < kMaxWorldBodies) {
+				world::Collide(e.ragdollCollide_);
 				world::Add(a.get());
 			}
 		});
@@ -253,7 +291,11 @@ namespace delirium
 				continue;
 			}
 			// (one Delirium has on her feet too: the other's bodies only stop her in its physics, they do not push her)
-			const bool feet = Upright(by);
+			bool       settled = true;
+			const bool feet = Upright(by, &settled);
+			if (feet && !settled) {
+				continue;  // ignore first-frame DriveToTargets snap right after upright LinkBodies
+			}
 			if (!feet && !by->IsInRagdollState()) {
 				continue;
 			}
@@ -262,6 +304,9 @@ namespace delirium
 			const float speed = t.vel.Length();
 			if (t.coming < 0.5f * least || speed < least || !StruckNow(t.who)) {
 				continue;
+			}
+			if (AtActiveCap() && !FindActive(target)) {
+				continue;  // avoid chain-reaction cascades past the active NPC cap
 			}
 			logger::info("{:08X}'s body ({}) strikes {:08X} at {:.1f} m/s ({:.1f} towards her), Havok's contact", t.by, feet ? "on her feet" : "ragdolled", t.who, speed,
 				t.closing);

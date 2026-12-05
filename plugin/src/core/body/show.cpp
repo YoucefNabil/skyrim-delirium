@@ -163,16 +163,57 @@ namespace delirium
 				b.next = node->world;
 			}
 		}
-		// the bones a physics mod may write over before she is drawn, each with the nearest copied bone above it, parents first
-		p.follow.clear();
-		{
+		const bool nodesChanged = a.drawnWorld.size() != p.lastNodeCount;
+		const bool needScan = p.skins.empty() || nodesChanged || ++p.scanTick >= 30;
+		bool       addedBones = false;
+		if (needScan) {
+			p.scanTick = 0;
+			// meshes that still read the live bones (new ones: gear put on, blood decals) move over to the copy
+			a.nodeStack.clear();
+			a.nodeStack.push_back(a_root);
+			while (!a.nodeStack.empty()) {
+				auto* n = a.nodeStack.back();
+				a.nodeStack.pop_back();
+				if (auto* g = n->AsGeometry()) {
+					auto* skin = g->GetGeometryRuntimeData().skinInstance.get();
+					if (skin && skin->skinData && skin->bones && skin->boneWorldTransforms) {
+						bool moved = false;
+						EnterCriticalSection(SkinLock(skin));
+						for (std::uint32_t i = 0; i < skin->skinData->bones; ++i) {
+							auto* b = skin->bones[i];
+							if (b && skin->boneWorldTransforms[i] == &b->world && a.drawnWorld.contains(b)) {
+								auto [it, inserted] = p.bones.try_emplace(b, ShownPose::Bone{ b->world, b->world });
+								skin->boneWorldTransforms[i] = &it->second.drawn;
+								moved = true;
+								addedBones |= inserted;
+							}
+						}
+						LeaveCriticalSection(SkinLock(skin));
+						if (moved && std::ranges::find(p.skins, skin, [](const auto& s) { return s.get(); }) == p.skins.end()) {
+							p.skins.emplace_back(skin);
+						}
+					}
+				}
+				if (auto* node = n->AsNode()) {
+					for (auto& c : node->GetChildren()) {
+						if (c) {
+							a.nodeStack.push_back(c.get());
+						}
+					}
+				}
+			}
+		}
+		// rebuild p.follow only when new bones/skins were added or the 3D node count changed (instead of sorting every frame)
+		if (addedBones || nodesChanged || (p.follow.empty() && !p.bones.empty())) {
+			p.follow.clear();
 			std::vector<std::pair<int, ShownPose::Follow>> f;
+			f.reserve(p.bones.size());
 			for (auto& [node, b] : p.bones) {
 				if (!node->parent || !a.drawnWorld.contains(node)) {
 					continue;
 				}
-				int             depth = 0;
-				RE::NiAVObject* anchor{};
+				int              depth = 0;
+				RE::NiAVObject*  anchor{};
 				ShownPose::Bone* anchorBone{};
 				for (auto* up = node->parent; up; up = up->parent, ++depth) {
 					if (!anchor) {
@@ -187,40 +228,11 @@ namespace delirium
 				}
 			}
 			std::ranges::sort(f, {}, &std::pair<int, ShownPose::Follow>::first);
+			p.follow.reserve(f.size());
 			for (auto& [d, e] : f) {
 				p.follow.push_back(std::move(e));
 			}
-		}
-		// meshes that still read the live bones (new ones: gear put on, blood decals) move over to the copy
-		std::vector<RE::NiAVObject*> stack{ a_root };
-		while (!stack.empty()) {
-			auto* n = stack.back();
-			stack.pop_back();
-			if (auto* g = n->AsGeometry()) {
-				auto* skin = g->GetGeometryRuntimeData().skinInstance.get();
-				if (skin && skin->skinData && skin->bones && skin->boneWorldTransforms) {
-					bool moved = false;
-					EnterCriticalSection(SkinLock(skin));
-					for (std::uint32_t i = 0; i < skin->skinData->bones; ++i) {
-						auto* b = skin->bones[i];
-						if (b && skin->boneWorldTransforms[i] == &b->world && a.drawnWorld.contains(b)) {
-							skin->boneWorldTransforms[i] = &p.bones.try_emplace(b, ShownPose::Bone{ b->world, b->world }).first->second.drawn;
-							moved = true;
-						}
-					}
-					LeaveCriticalSection(SkinLock(skin));
-					if (moved && std::ranges::find(p.skins, skin, [](const auto& s) { return s.get(); }) == p.skins.end()) {
-						p.skins.emplace_back(skin);
-					}
-				}
-			}
-			if (auto* node = n->AsNode()) {
-				for (auto& c : node->GetChildren()) {
-					if (c) {
-						stack.push_back(c.get());
-					}
-				}
-			}
+			p.lastNodeCount = a.drawnWorld.size();
 		}
 		if (p.skins.empty()) {
 			return;
@@ -261,6 +273,8 @@ namespace delirium
 		p.follow.clear();
 		Retire(std::move(p.bones));
 		p.bones.clear();
+		p.lastNodeCount = 0;
+		p.scanTick = 0;
 		p.published = p.held = 0;
 		p.heldLast = false;
 	}

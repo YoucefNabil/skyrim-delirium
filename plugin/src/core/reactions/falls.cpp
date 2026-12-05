@@ -27,26 +27,25 @@ namespace delirium
 		if (drop < highFallDrop_ || drop > fallen || vel.z * kUnit > -3.0f || !Eligible(a_actor, "high fall", true)) {
 			return;
 		}
+		const RE::FormID id = a_actor->GetFormID();
+		if (FindActive(a_actor) || IsSkipped(id)) {
+			return;
+		}
 		std::scoped_lock l(lock_);
-		for (auto& p : active_) {
-			if (p->actor.get().get() == a_actor) {
-				return;
-			}
-		}
-		for (auto& h : skip_) {
-			if (h.get().get() == a_actor) {
-				return;
-			}
-		}
-		if (std::ranges::find(noFallBody_, a_actor->GetFormID()) != noFallBody_.end()) {
+		if (FindActive(a_actor) || IsSkipped(id)) {
 			return;
 		}
-		logger::info("{:08X} '{}': falling {:.1f} m so far ({:.2f} s in the air): high fall", a_actor->GetFormID(), a_actor->GetName(), drop, cc->fallTime);
-		if (!Activate(a_actor)) {
-			noFallBody_.push_back(a_actor->GetFormID());  // no Delirium body for this skeleton: not tried again
+		if (std::ranges::find(noFallBody_, id) != noFallBody_.end() || AtActiveCap()) {
 			return;
 		}
-		auto& a = *active_.back();
+		logger::info("{:08X} '{}': falling {:.1f} m so far ({:.2f} s in the air): high fall", id, a_actor->GetName(), drop, cc->fallTime);
+		std::unique_lock<std::recursive_mutex> al;
+		auto                                   act = Activate(a_actor, al, false, false, false);
+		if (!act) {
+			noFallBody_.push_back(id);  // no Delirium body for this skeleton: not tried again
+			return;
+		}
+		auto& a = *act;
 		dl.nm_msg_begin(a.agent, "stopAllBehaviours");
 		dl.nm_msg_send(a.agent, a.world);
 		dl.nm_msg_begin(a.agent, "highFall");

@@ -135,6 +135,8 @@ namespace delirium
 			std::size_t  maxTris{};
 			Tris&        out;
 			GatherStats& st;
+			std::vector<P>                             faceBuf;  // reused across Hull planes
+			std::vector<std::vector<RE::hkpShapeKey>>  keyBufs;  // one per recursion depth, reused across BVTree/MOPP shapes
 
 			bool Full() const { return out.Count() >= maxTris; }
 			bool Overlaps(P lo, P hi) const
@@ -247,7 +249,8 @@ namespace delirium
 				for (int k = 0; k < planes.size(); ++k) {
 					const P     nrm = Of(planes[k]);
 					const float d = planes[k].quad.m128_f32[3];
-					std::vector<P> face;
+					auto&       face = faceBuf;
+					face.clear();
 					for (const P& p : v) {
 						if (std::abs(Dot(nrm, p) + d) < eps) {
 							face.push_back(p);
@@ -394,7 +397,14 @@ namespace delirium
 						RE::hkAabb q;
 						q.min = Hk(lo);
 						q.max = Hk(hi);
-						std::vector<RE::hkpShapeKey> keys(16384);
+						const auto dIdx = static_cast<std::size_t>(std::max(depth, 0));
+						if (keyBufs.size() <= dIdx) {
+							keyBufs.resize(dIdx + 1);
+						}
+						auto& keys = keyBufs[dIdx];
+						if (keys.size() < 16384) {
+							keys.resize(16384);
+						}
 						const auto n = bv->QueryAabbImpl(q, keys.data(), static_cast<std::int32_t>(keys.size()));
 						Children(c, s, x, depth, keys.data(), std::min<std::size_t>(n, keys.size()));
 						return;
@@ -449,10 +459,18 @@ namespace delirium
 		}
 		const P c{ a_center.x * s, a_center.y * s, a_center.z * s };
 		const float r = a_radius * s, h = a_height * s;
-		Gather g{ c - P{ r, r, h }, c + P{ r, r, h }, P{ a_origin.x * s, a_origin.y * s, a_origin.z * s }, kUnit / s, a_maxTris, a_out, a_stats };
+		const std::size_t pre = std::min<std::size_t>(a_maxTris, 4096);
+		if (a_out.pos.capacity() < pre * 9) {
+			a_out.pos.reserve(pre * 9);
+		}
+		if (a_out.idx.capacity() < pre * 3) {
+			a_out.idx.reserve(pre * 3);
+		}
+		Gather g{ c - P{ r, r, h }, c + P{ r, r, h }, P{ a_origin.x * s, a_origin.y * s, a_origin.z * s }, kUnit / s, a_maxTris, a_out, a_stats, {}, {} };
 
 		RE::BSReadLockGuard lock(bhk->worldLock);
 		Collector           col;
+		col.found.reserve(256);
 		RE::hkAabb          box;
 		box.min = Hk(g.qmin);
 		box.max = Hk(g.qmax);

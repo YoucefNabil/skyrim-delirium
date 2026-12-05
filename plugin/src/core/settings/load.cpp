@@ -253,9 +253,9 @@ namespace delirium
 
 	void Engine::LoadReactions(const CSimpleIniA& ini)
 	{
-		rules_.clear();
+		std::unordered_map<std::string, Rule> next;
 		for (const auto& [k, v] : BuiltInRows()) {
-			rules_[k] = ParseRule(v);
+			next[k] = ParseRule(v);
 		}
 		CSimpleIniA::TNamesDepend keys;
 		ini.GetAllKeys("Reactions", keys);
@@ -266,15 +266,20 @@ namespace delirium
 			if (!IsRowKey(k.pItem)) {
 				continue;  // a setting (fHeavyOomph), not a row
 			}
-			rules_[key] = ParseRule(ini.GetValue("Reactions", k.pItem, ""));
+			next[key] = ParseRule(ini.GetValue("Reactions", k.pItem, ""));
 			++own;
 		}
-		for (const auto& [k, r] : rules_) {
+		for (const auto& [k, r] : next) {
 			for (const auto& n : UnknownBehaviours(r)) {
 				logger::warn("[Reactions] {}: unknown behaviour '{}'", k, n);
 			}
 		}
-		logger::info("reaction table: {} rows ({} from the ini)", rules_.size(), own);
+		const auto total = next.size();
+		{
+			std::unique_lock wl(rulesLock_);
+			rules_ = std::move(next);
+		}
+		logger::info("reaction table: {} rows ({} from the ini)", total, own);
 	}
 
 	std::vector<std::string> Engine::UnknownBehaviours(const Rule& a_rule)

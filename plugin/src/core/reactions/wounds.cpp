@@ -20,6 +20,7 @@ namespace delirium
 			return;
 		}
 		// the healed ones go; hers heals on from now
+		std::scoped_lock wl(woundsLock_);
 		std::erase_if(wounds_, [&](const auto& w) { return w.second.Left(healTime_) <= 0.0f; });
 		auto&       w = wounds_[a_actor->GetFormID()];
 		const float k = w.Left(healTime_);
@@ -66,15 +67,20 @@ namespace delirium
 		if (!woundsOn_) {
 			return;
 		}
-		const auto it = wounds_.find(a_actor->GetFormID());
-		if (it == wounds_.end()) {
-			return;
+		Wounds w;
+		{
+			std::scoped_lock wl(woundsLock_);
+			const auto       it = wounds_.find(a_actor->GetFormID());
+			if (it == wounds_.end()) {
+				return;
+			}
+			w = it->second;
 		}
-		if (a.hurtPart < 0 && it->second.part >= 0) {
-			a.hurtPart = it->second.part;
-			a.hurtAt = it->second.local;
+		if (a.hurtPart < 0 && w.part >= 0) {
+			a.hurtPart = w.part;
+			a.hurtAt = w.local;
 		}
-		ApplyWounds(a, it->second);
+		ApplyWounds(a, w);
 	}
 
 	void Engine::ApplyWounds(Active& a, const Wounds& w)

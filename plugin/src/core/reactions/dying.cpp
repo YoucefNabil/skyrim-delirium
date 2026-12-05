@@ -135,11 +135,14 @@ namespace delirium
 		const auto id = a_actor->GetFormID();
 		bool       pin = true;
 		{
-			std::scoped_lock l(lock_);
-			Active* act = nullptr;
-			for (auto& p : active_) {
-				if (p->actor.get().get() == a_actor) {
-					act = p.get();
+			std::scoped_lock                       l(lock_);
+			std::unique_lock<std::recursive_mutex> al;
+			auto                                   act = FindActive(a_actor);
+			if (act) {
+				al = std::unique_lock(act->mtx);
+				if (act->released) {
+					act.reset();
+					al.unlock();
 				}
 			}
 			if (act) {
@@ -154,11 +157,11 @@ namespace delirium
 					logger::info("{:08X}: killing blow in a ragdoll or killmove: dies at once", id);
 					return false;
 				}
-				if (!Activate(a_actor, false)) {
+				act = Activate(a_actor, al, false);
+				if (!act) {
 					logger::info("{:08X}: killing blow: Delirium can't take her, Skyrim's own death", id);
 					return false;
 				}
-				act = active_.back().get();
 			}
 			if (pin) {
 				act->EnterPinnedDeath(id);
@@ -170,10 +173,10 @@ namespace delirium
 		Kill(a_actor, a_attacker, a_damage, a_sendEvent, true);  // instant ragdoll: no canned death animation
 		if (!a_actor->IsDead()) {
 			logger::info("{:08X}: still alive after the kill? (essential, a script)", id);
-			std::scoped_lock l(lock_);
-			for (auto& p : active_) {
-				if (p->actor.get().get() == a_actor) {
-					Unpin(*p, "not dead");
+			if (auto act = FindActive(a_actor)) {
+				std::scoped_lock al(act->mtx);
+				if (!act->released) {
+					Unpin(*act, "not dead");
 				}
 			}
 			return true;
@@ -192,11 +195,11 @@ namespace delirium
 
 	void Engine::StumbleShot(RE::Actor* a_actor, RE::Actor* a_killer)
 	{
-		std::scoped_lock l(lock_);
-		for (auto& p : active_) {
-			if (p->actor.get().get() == a_actor && p->IsPinned() && !p->heldDeath) {
-				p->heldDeath = true;
-				StartShot(*p, a_actor, a_killer);
+		if (auto act = FindActive(a_actor)) {
+			std::scoped_lock al(act->mtx);
+			if (!act->released && act->IsPinned() && !act->heldDeath) {
+				act->heldDeath = true;
+				StartShot(*act, a_actor, a_killer);
 			}
 		}
 	}
@@ -225,7 +228,7 @@ namespace delirium
 		NoteHurt(a, hit.part, hit.hp);
 		PickDeathStyle(a, hit.part, fromBehind);
 		std::string key;
-		const Rule* row = StyleRow(a, key);
+		auto        row = StyleRow(a, key);
 		if (!row) {
 			row = FindRule({ "stand.lethal" }, key);
 		}
@@ -301,16 +304,9 @@ namespace delirium
 		}
 		std::string key = "([Deaths])";
 		Rule        rule;
-		bool        found = false;
-		for (const auto& k : keys) {
-			if (auto it = rules_.find(k); it != rules_.end()) {
-				rule = it->second;
-				key = k;
-				found = true;
-				break;
-			}
-		}
-		if (!found) {
+		if (auto found = FindRule(keys, key)) {
+			rule = std::move(*found);
+		} else {
 			rule = ParseRule(a_held ? fmt::format("writhe:{}", dyingWrithe_) :
 			                          fmt::format("shot:{}, push, catch:{}, writhe:{}", dyingHealth_, dyingCatch_, dyingWrithe_));
 		}

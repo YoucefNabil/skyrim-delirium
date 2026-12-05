@@ -57,7 +57,7 @@ namespace delirium
 		}
 		// the reaction table: down.element, down (by default from [Down] fFoetalChance, and fClutchChance when she is hurt)
 		std::string key = "(fFoetalChance, fClutchChance)";
-		const Rule* found = FindRule({ std::string("down.") + ElementName(el), "down" }, key);
+		auto        found = FindRule({ std::string("down.") + ElementName(el), "down" }, key);
 		const float clutch = a.hurtPart >= 0 ? clutchChance_ : 0.0f, rest = 1.0f - clutch;
 		const Rule  rule = found ? *found :
 		                           ParseRule(fmt::format("clutch:{}, foetal:{}, writhe:{}, roll:{}", clutch, foetalChance_ * rest,

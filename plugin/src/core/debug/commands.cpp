@@ -107,13 +107,9 @@ namespace delirium
 			} else if (w[0] == "reset") {
 				// stand the NPC 150 units in front of the player, facing the player (a push sends her away from him)
 				if (auto* a = actor(1)) {
-					{
-						std::scoped_lock l(lock_);
-						for (std::size_t i = active_.size(); i-- > 0;) {
-							if (active_[i]->actor.get().get() == a) {
-								Release(i, "reset");
-							}
-						}
+					if (auto act = FindActive(a)) {
+						std::scoped_lock al(act->mtx);
+						ReleaseActive(*act, "reset");
 					}
 					auto*       player = RE::PlayerCharacter::GetSingleton();
 					const float h = player->GetAngleZ();
@@ -240,7 +236,7 @@ namespace delirium
 			} else if (w[0] == "bodies" && w.size() >= 3) {
 				if (auto* a = actor(2)) {
 					if (w[1] == "add") {
-						world::Collide();
+						world::Collide(ragdollCollide_);
 						world::Add(a, true);
 					} else if (w[1] == "remove") {
 						logger::info("world: {:08X} ragdoll {} Skyrim's world", a->GetFormID(), world::Remove(a) ? "out of" : "was not in");
@@ -291,9 +287,13 @@ namespace delirium
 					walk(walk, a->Get3D(false), 0);
 				}
 			} else if (w[0] == "status") {
-				std::scoped_lock l(lock_);
-				logger::info("status: ready {}, {} active", ready_, active_.size());
-				for (const auto& a : active_) {
+				const auto all = SnapshotActive();
+				logger::info("status: ready {}, {} active", ready_, all.size());
+				for (const auto& a : all) {
+					std::scoped_lock al(a->mtx);
+					if (a->released) {
+						continue;
+					}
 					auto act = a->actor.get();
 					logger::info("  {:08X}: age {:.1f} s, phase {}, in ragdoll {}", act ? act->GetFormID() : 0, a->age, Active::PhaseName(a->phase),
 						act && act->IsInRagdollState());
@@ -361,8 +361,9 @@ namespace delirium
 		}
 		std::scoped_lock l(lock_);
 		if (a_key == releaseKey_) {
-			for (std::size_t i = active_.size(); i-- > 0;) {
-				Release(i, "release key");
+			for (auto& act : SnapshotActive()) {
+				std::scoped_lock al(act->mtx);
+				ReleaseActive(*act, "release key");
 			}
 			return;
 		}
@@ -370,14 +371,16 @@ namespace delirium
 			logger::info("push key: no living NPC under the crosshair (or selected in the console)");
 			return;
 		}
-		for (auto& a : active_) {
-			if (a->actor.get().get() == target) {
-				Push(*a, target);
+		if (auto act = FindActive(target)) {
+			std::scoped_lock al(act->mtx);
+			if (!act->released) {
+				Push(*act, target);
 				return;
 			}
 		}
-		if (Activate(target)) {
-			Push(*active_.back(), target);
+		std::unique_lock<std::recursive_mutex> al;
+		if (auto act = Activate(target, al)) {
+			Push(*act, target);
 		}
 	}
 

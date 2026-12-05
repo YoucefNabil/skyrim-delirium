@@ -19,8 +19,9 @@ namespace delirium::world
 	{
 		using Layer = RE::COL_LAYER;
 
-		std::mutex                                   g_lock;       // g_added
-		std::vector<RE::ActorHandle>                 g_added;      // whose ragdoll we put in the world
+		std::mutex                                   g_lock;        // g_added
+		std::vector<RE::ActorHandle>                 g_added;       // whose ragdoll we put in the world
+		std::atomic<std::size_t>                     g_addedCount{ 0 };
 		// the bits we set in the collision filter's layer rows that were not set before (main thread). Only those are
 		// ours to clear: another mod (PLANCK, Precision) may have set its own in the same rows since
 		std::optional<std::array<std::uint64_t, 64>> g_filterOurs;
@@ -86,6 +87,23 @@ namespace delirium::world
 			s.mean /= static_cast<float>(s.at.size());
 		}
 		return s;
+	}
+
+	bool InWorld(RE::Actor* a_actor)
+	{
+		bool in = false;
+		ForGraphs(a_actor, [&](RE::BShkbAnimationGraph& g) {
+			if (in) {
+				return;
+			}
+			for (auto* b : g.characterInstance.ragdollDriver->ragdoll->rigidBodies) {
+				if (b && b->world) {
+					in = true;
+					break;
+				}
+			}
+		});
+		return in;
 	}
 
 	std::vector<Capsule> Capsules(RE::Actor* a_actor)
@@ -155,6 +173,48 @@ namespace delirium::world
 		return { feet + RE::NiPoint3(0.0f, 0.0f, kRadius), feet + RE::NiPoint3(0.0f, 0.0f, tall - kRadius), kRadius, vel * s };
 	}
 
+	std::vector<Capsule> Proxy(RE::Actor* a_actor)
+	{
+		const auto* st = a_actor->AsActorState();
+		const bool  upright = !a_actor->IsDead() && !a_actor->IsInRagdollState() && !a_actor->IsSneaking() &&
+		                      (!st || st->GetSitSleepState() == RE::SIT_SLEEP_STATE::kNormal);
+		if (upright) {
+			return { Standing(a_actor) };
+		}
+		// seated, crouched, or downed: 1-2 bone capsules (torso/head + lower body) without locking Havok/animation graphs
+		if (auto* root = a_actor->Get3D(false)) {
+			const float s = RE::bhkWorld::GetWorldScale();
+			auto*       pelvis = root->GetObjectByName("NPC Pelvis [Pelv]");
+			auto*       head = root->GetObjectByName("NPC Head [Head]");
+			if (pelvis && head) {
+				const auto p = pelvis->world.translate * s;
+				const auto h = head->world.translate * s;
+				const auto ok = [](const RE::NiPoint3& a, const RE::NiPoint3& b) {
+					const auto d = b - a;
+					return std::isfinite(a.x + a.y + a.z + b.x + b.y + b.z) && d.Length() < 3.0f;
+				};
+				if (ok(p, h)) {
+					RE::NiPoint3 vel;
+					a_actor->GetLinearVelocity(vel);
+					const auto           v = vel * s;
+					std::vector<Capsule> out;
+					out.reserve(2);
+					out.push_back({ p, h, 0.22f, v });
+					auto* lf = root->GetObjectByName("NPC L Foot [Lft ]");
+					auto* rf = root->GetObjectByName("NPC R Foot [Rft ]");
+					if (lf || rf) {
+						const auto f = (lf && rf ? (lf->world.translate + rf->world.translate) * 0.5f : (lf ? lf : rf)->world.translate) * s;
+						if (ok(f, p)) {
+							out.push_back({ f, p, 0.20f, v });
+						}
+					}
+					return out;
+				}
+			}
+		}
+		return { Standing(a_actor) };
+	}
+
 	bool Add(RE::Actor* a_actor, bool a_log)
 	{
 		auto* world = CellWorld(a_actor);
@@ -165,35 +225,46 @@ namespace delirium::world
 			return false;
 		}
 		bool                           added = false;
+		bool                           found = false;
 		std::vector<RE::hkpRigidBody*> bodies;
-		const bool                     found = ForGraphs(a_actor, [&](RE::BShkbAnimationGraph& g) {
-			if (!g.physicsWorld) {
-				g.physicsWorld = world;
-			}
-			RE::BSWriteLockGuard wl(world->worldLock);
-			const bool           ok = g.AddRagdollToWorld();
-			if (ok) {
-				g.SetRagdollConstraintsFromBhkConstraints();
-				for (auto* b : g.characterInstance.ragdollDriver->ragdoll->rigidBodies) {
-					bodies.push_back(b);
+		{
+			RE::BSTSmartPointer<RE::BSAnimationGraphManager> mgr;
+			if (a_actor->GetAnimationGraphManager(mgr) && mgr) {
+				RE::BSSpinLockGuard  l(mgr->GetRuntimeData().updateLock);
+				RE::BSWriteLockGuard wl(world->worldLock);
+				for (auto& g : mgr->graphs) {
+					if (!g || !g->characterInstance.ragdollDriver || !g->characterInstance.ragdollDriver->ragdoll) {
+						continue;
+					}
+					found = true;
+					if (!g->physicsWorld) {
+						g->physicsWorld = world;
+					}
+					const bool ok = g->AddRagdollToWorld();
+					if (ok) {
+						g->SetRagdollConstraintsFromBhkConstraints();
+						for (auto* b : g->characterInstance.ragdollDriver->ragdoll->rigidBodies) {
+							bodies.push_back(b);
+						}
+					}
+					added = added || ok;
+				}
+				if (added) {
+					contacts::Listen(a_actor->GetFormID(), bodies);
 				}
 			}
-			added = added || ok;
-		});
+		}
 		if (a_log) {
 			logger::info("world: {:08X} '{}' ragdoll {}", a_actor->GetFormID(), a_actor->GetName(),
 				!found ? "missing" : added ? "added to Skyrim's world" : "NOT added to Skyrim's world");
 		}
 		if (added) {
-			{
-				RE::BSWriteLockGuard wl(world->worldLock);
-				contacts::Listen(a_actor->GetFormID(), bodies);
-			}
 			const auto       h = a_actor->CreateRefHandle();
 			std::scoped_lock l(g_lock);
 			// the list only grows by who stands here now: the ones that are gone make room
 			std::erase_if(g_added, [&](const RE::ActorHandle& x) { return x == h || !x.get(); });
 			g_added.push_back(h);
+			g_addedCount.store(g_added.size(), std::memory_order_relaxed);
 			g_changed = true;
 		}
 		return added;
@@ -202,16 +273,46 @@ namespace delirium::world
 	bool Remove(RE::Actor* a_actor)
 	{
 		bool removed = false;
-		ForGraphs(a_actor, [&](RE::BShkbAnimationGraph& g) {
-			// seen: the graph's physicsWorld is null again while its bodies are still in the cell's world
-			if (auto* world = g.physicsWorld ? g.physicsWorld : CellWorld(a_actor)) {
-				if (!g.physicsWorld) {
-					g.physicsWorld = world;
+		bool forgot = false;
+		{
+			RE::BSTSmartPointer<RE::BSAnimationGraphManager> mgr;
+			if (a_actor->GetAnimationGraphManager(mgr) && mgr) {
+				RE::BSSpinLockGuard l(mgr->GetRuntimeData().updateLock);
+				for (auto& g : mgr->graphs) {
+					if (!g || !g->characterInstance.ragdollDriver || !g->characterInstance.ragdollDriver->ragdoll) {
+						continue;
+					}
+					// seen: the graph's physicsWorld is null again while its bodies are still in the cell's world
+					if (auto* world = g->physicsWorld ? g->physicsWorld : CellWorld(a_actor)) {
+						if (!g->physicsWorld) {
+							g->physicsWorld = world;
+						}
+						RE::BSWriteLockGuard wl(world->worldLock);
+						removed = g->RemoveRagdollFromWorld() || removed;
+						if (!forgot) {
+							contacts::Forget(a_actor->GetFormID());
+							forgot = true;
+						}
+					}
 				}
-				RE::BSWriteLockGuard wl(world->worldLock);
-				removed = g.RemoveRagdollFromWorld() || removed;
 			}
-		});
+		}
+		if (!forgot) {
+			if (auto* world = CellWorld(a_actor)) {
+				RE::BSWriteLockGuard wl(world->worldLock);
+				contacts::Forget(a_actor->GetFormID());
+			} else {
+				contacts::Forget(a_actor->GetFormID());
+			}
+		}
+		std::scoped_lock l(g_lock);
+		std::erase(g_added, a_actor->CreateRefHandle());
+		g_addedCount.store(g_added.size(), std::memory_order_relaxed);
+		return removed;
+	}
+
+	void Detach(RE::Actor* a_actor)
+	{
 		if (auto* world = CellWorld(a_actor)) {
 			RE::BSWriteLockGuard wl(world->worldLock);
 			contacts::Forget(a_actor->GetFormID());
@@ -220,35 +321,87 @@ namespace delirium::world
 		}
 		std::scoped_lock l(g_lock);
 		std::erase(g_added, a_actor->CreateRefHandle());
-		return removed;
+		g_addedCount.store(g_added.size(), std::memory_order_relaxed);
+	}
+
+	bool ClaimDetach(RE::ActorHandle a_handle)
+	{
+		if (g_addedCount.load(std::memory_order_relaxed) == 0) {
+			return false;
+		}
+		std::scoped_lock l(g_lock);
+		const bool       had = std::erase(g_added, a_handle) > 0;
+		if (had) {
+			g_addedCount.store(g_added.size(), std::memory_order_relaxed);
+		}
+		return had;
+	}
+
+	bool HasAdded()
+	{
+		return g_addedCount.load(std::memory_order_relaxed) != 0;
+	}
+
+	std::size_t AddedCount()
+	{
+		return g_addedCount.load(std::memory_order_relaxed);
+	}
+
+	bool IsAdded(RE::ActorHandle a_handle)
+	{
+		if (g_addedCount.load(std::memory_order_relaxed) == 0) {
+			return false;
+		}
+		std::scoped_lock l(g_lock);
+		return std::ranges::contains(g_added, a_handle);
 	}
 
 	std::vector<RE::ActorHandle> Added()
 	{
+		if (g_addedCount.load(std::memory_order_relaxed) == 0) {
+			return {};
+		}
 		std::scoped_lock l(g_lock);
 		return g_added;
 	}
 
-	void Collide()
+	void Collide(bool a_ragdollCollide)
 	{
-		if (g_filterOurs) {
-			return;
-		}
 		auto* f = RE::bhkCollisionFilter::GetSingleton();
 		if (!f) {
 			return;
 		}
+		const auto deadRow = std::to_underlying(Layer::kDeadBip);
+		const auto deadBit = 1ull << deadRow;
+		if (g_filterOurs) {
+			auto& ours = *g_filterOurs;
+			if (a_ragdollCollide) {
+				if (!(f->layerBitfields[deadRow] & deadBit)) {
+					Allow(*f, ours, Layer::kDeadBip, Layer::kDeadBip);
+					logger::info("world: ragdoll-vs-ragdoll (DeadBip) collision on");
+				}
+			} else if (ours[deadRow] & deadBit) {
+				f->layerBitfields[deadRow] &= ~deadBit;
+				ours[deadRow] &= ~deadBit;
+				logger::info("world: ragdoll-vs-ragdoll (DeadBip) collision off");
+			}
+			return;
+		}
 		auto& ours = g_filterOurs.emplace();
 		// a standing NPC's bodies are on Biped; a seated or furniture-bound one's on BipedNoCC (seen: Lydia, Bassianus
-		// in the inn); a knocked-down one's on DeadBip, living or not (seen: Lydia in the air after Skyrim's push)
-		for (const auto a : { Layer::kBiped, Layer::kBipedNoCC, Layer::kDeadBip }) {
-			Allow(*f, ours, a, Layer::kBiped);
-			Allow(*f, ours, a, Layer::kBipedNoCC);
-			Allow(*f, ours, a, Layer::kDeadBip);
+		// in the inn); a knocked-down one's on DeadBip, living or not (seen: Lydia in the air after Skyrim's push).
+		// DeadBip <-> DeadBip is off by default: piling ragdolls into one Havok island stalls physics on a single thread.
+		Allow(*f, ours, Layer::kBiped, Layer::kBiped);
+		Allow(*f, ours, Layer::kBiped, Layer::kBipedNoCC);
+		Allow(*f, ours, Layer::kBipedNoCC, Layer::kBipedNoCC);
+		Allow(*f, ours, Layer::kBiped, Layer::kDeadBip);
+		Allow(*f, ours, Layer::kBipedNoCC, Layer::kDeadBip);
+		if (a_ragdollCollide) {
+			Allow(*f, ours, Layer::kDeadBip, Layer::kDeadBip);
 		}
 		g_changed = true;
-		logger::info("world: biped bodies meet each other; Biped's row {:016X} (our bits {:016X})", f->layerBitfields[std::to_underlying(Layer::kBiped)],
-			ours[std::to_underlying(Layer::kBiped)]);
+		logger::info("world: biped bodies meet each other (DeadBip-vs-DeadBip {}); Biped's row {:016X} (our bits {:016X})",
+			a_ragdollCollide ? "on" : "off", f->layerBitfields[std::to_underlying(Layer::kBiped)], ours[std::to_underlying(Layer::kBiped)]);
 	}
 
 	bool Changed()
@@ -271,6 +424,7 @@ namespace delirium::world
 		{
 			std::scoped_lock l(g_lock);
 			added.swap(g_added);
+			g_addedCount.store(0, std::memory_order_relaxed);
 		}
 		// Skyrim's own ragdoll (she was knocked down meanwhile) stays in: only the standing ones go back out
 		int out = 0;

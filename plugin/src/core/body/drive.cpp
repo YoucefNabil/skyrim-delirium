@@ -32,7 +32,8 @@ namespace delirium
 		if (friction_ >= 1.0f || !a.sky.eased.empty() || !a.sky.driver || !a.sky.driver->ragdoll) {
 			return;
 		}
-		int n = 0;
+		int              n = 0;
+		std::scoped_lock el(easedLock_);
 		for (auto* ci : a.sky.driver->ragdoll->constraints) {
 			auto* d = ci ? ci->data : nullptr;
 			auto* f = d ? FrictionOf(d) : nullptr;
@@ -57,6 +58,10 @@ namespace delirium
 
 	void Engine::RestoreJoints(Active& a)
 	{
+		if (a.sky.eased.empty()) {
+			return;
+		}
+		std::scoped_lock el(easedLock_);
 		for (auto* d : a.sky.eased) {
 			if (auto it = eased_.find(d); it != eased_.end() && --it->second.second <= 0) {
 				if (auto* f = FrictionOf(d)) {
@@ -413,12 +418,16 @@ namespace delirium
 
 	void Engine::DriveRagdoll(RE::Actor* a_actor, RE::hkbRagdollDriver* a_driver, float a_dt, bool a_after)
 	{
-		std::scoped_lock l(lock_);
-		for (auto& p : active_) {
-			auto& a = *p;
-			if (a.actor.get().get() != a_actor) {
-				continue;
-			}
+		auto act = FindActive(a_actor);
+		if (!act) {
+			return;
+		}
+		std::scoped_lock al(act->mtx);
+		auto&            a = *act;
+		if (a.released) {
+			return;
+		}
+		{
 			a.sky.driver = a_driver;
 			if (!a_after) {
 				++a.physSteps;

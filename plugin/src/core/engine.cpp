@@ -207,22 +207,93 @@ namespace delirium
 		if (has("Hits.iMaxSteps")) {
 			dl.nm_set_task_param("NMShot_Standing", "*", "shotMaxSteps", static_cast<float>(maxSteps_));
 		}
+		if (std::ranges::any_of(a_names, [](const std::string& n) { return n.rfind("Collision.", 0) == 0; })) {
+			ClearWorldCache();
+		}
+		if (has("Bodies.bRagdollCollide") && world::Changed()) {
+			g_tasks->AddTask([]() {
+				if (world::Changed()) {
+					world::Collide(Engine::Get().ragdollCollide_);
+				}
+			});
+		}
 		if ((has("Deaths.bNoKillMoves") && noKillMoves_) || (has("Deaths.bNoKillCams") && noKillCams_)) {
 			NoKillMoves();  // turned off again only by a new game start (a save keeps the KillMove global)
 		}
 	}
 
+	std::shared_ptr<Engine::Active> Engine::FindActive(RE::Actor* a_actor) const
+	{
+		if (!a_actor || g_count.load(std::memory_order_relaxed) == 0) {
+			return nullptr;
+		}
+		std::shared_lock rl(activeMapLock_);
+		const auto       it = activeById_.find(a_actor->GetFormID());
+		if (it == activeById_.end()) {
+			return nullptr;
+		}
+		return it->second->actor.get().get() == a_actor ? it->second : nullptr;
+	}
+
+	std::vector<std::shared_ptr<Engine::Active>> Engine::SnapshotActive() const
+	{
+		std::vector<std::shared_ptr<Active>> out;
+		std::shared_lock                     rl(activeMapLock_);
+		out.reserve(activeById_.size());
+		for (const auto& [id, act] : activeById_) {
+			out.push_back(act);
+		}
+		return out;
+	}
+
+	bool Engine::IsSkipped(RE::FormID a_id) const
+	{
+		if (g_skip.load(std::memory_order_relaxed) == 0) {
+			return false;
+		}
+		std::scoped_lock sl(skipLock_);
+		return skip_.contains(a_id);
+	}
+
+	void Engine::MarkSkipped(RE::FormID a_id)
+	{
+		std::scoped_lock sl(skipLock_);
+		skip_.insert(a_id);
+		g_skip = static_cast<int>(skip_.size());
+	}
+
+	void Engine::UnmarkSkipped(RE::FormID a_id)
+	{
+		std::scoped_lock sl(skipLock_);
+		skip_.erase(a_id);
+		g_skip = static_cast<int>(skip_.size());
+	}
+
+	void Engine::ClearWorldCache()
+	{
+		std::scoped_lock wl(worldCacheLock_);
+		worldCache_.clear();
+	}
+
 	void Engine::ReleaseAll(const char* a_why)
 	{
 		std::scoped_lock l(lock_);
-		while (!active_.empty()) {
-			Release(active_.size() - 1, a_why);
+		for (auto& act : SnapshotActive()) {
+			std::scoped_lock al(act->mtx);
+			ReleaseActive(*act, a_why);
 		}
-		skip_.clear();
-		g_skip = 0;
-		wounds_.clear();
+		{
+			std::scoped_lock sl(skipLock_);
+			skip_.clear();
+			g_skip = 0;
+			releasedAt_.clear();
+		}
+		{
+			std::scoped_lock wl(woundsLock_);
+			wounds_.clear();
+		}
+		ClearWorldCache();
 		noFallBody_.clear();
-		releasedAt_.clear();
 		channelTick_.clear();
 		{
 			std::scoped_lock bl(bumpLock_);
@@ -244,9 +315,11 @@ namespace delirium
 		}
 		UnhookArrows();
 		std::scoped_lock l(lock_);
-		while (!active_.empty()) {
-			Release(active_.size() - 1, "core unloading");
+		for (auto& act : SnapshotActive()) {
+			std::scoped_lock al(act->mtx);
+			ReleaseActive(*act, "core unloading");
 		}
+		ClearWorldCache();
 		world::Leave();
 		UnhookUpdate3D();
 		UnhookPresent();
@@ -260,16 +333,17 @@ namespace delirium
 
 	bool Engine::Busy() { return g_count.load(std::memory_order_relaxed) != 0; }
 
+	bool Engine::AtActiveCap() const { return maxActive_ > 0 && g_count.load(std::memory_order_relaxed) >= maxActive_; }
+
 	bool Engine::KeepsDown(RE::Actor* a_actor)
 	{
-		std::scoped_lock l(lock_);
-		for (auto& p : active_) {
-			if (p->actor.get().get() == a_actor) {
-				// fallen and not yet settled: Delirium owns the body, Skyrim must not start its get-up
-				return p->HasKnock();
-			}
+		auto act = FindActive(a_actor);
+		if (!act) {
+			return false;
 		}
-		return false;
+		std::scoped_lock al(act->mtx);
+		// fallen and not yet settled: Delirium owns the body, Skyrim must not start its get-up
+		return !act->released && act->HasKnock();
 	}
 
 }

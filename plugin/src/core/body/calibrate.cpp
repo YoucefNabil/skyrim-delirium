@@ -220,6 +220,7 @@ namespace delirium
 			}
 		}
 		a.sky.linked = true;
+		a.refreshOrder.clear();  // rebuild cached RefreshBones chain with the newly linked sky.bodies
 		logger::info("{:08X}: Skyrim ragdoll has {} bodies, {} on bones:{}", a_actor->GetFormID(),
 			a.sky.driver->ragdoll->rigidBodies.size(), a.sky.bodies.size(), list);
 	}

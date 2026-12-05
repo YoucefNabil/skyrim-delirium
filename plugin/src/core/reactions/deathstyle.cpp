@@ -91,14 +91,14 @@ namespace delirium
 		const char* site = SiteName(a_part);
 		const bool  head = a_part == kNeck || a_part == kHead;
 		std::string key = "(none: fight)";
-		const Rule* row = (!head && a_fromBehind) ? FindRule({ "death.back", std::string("death.") + site, "death" }, key)
+		const auto  row = (!head && a_fromBehind) ? FindRule({ "death.back", std::string("death.") + site, "death" }, key)
 		                                          : FindRule({ std::string("death.") + site, "death" }, key);
 		const int   i = row ? Choose(*row, { kDeathStyles[0], kDeathStyles[1], kDeathStyles[2], kDeathStyles[3], kDeathStyles[4] }) : -1;
 		f.style = i < 0 ? DeathStyle::Fight : static_cast<DeathStyle>(i);
 		logger::info("  dying on her feet, hit in the {}{}: {} [{}: {}]", site, a_fromBehind ? " from behind" : "", StyleName(f.style), key, row ? row->text : "");
 	}
 
-	const Engine::Rule* Engine::StyleRow(const Active& a, std::string& a_key) const
+	std::optional<Engine::Rule> Engine::StyleRow(const Active& a, std::string& a_key) const
 	{
 		return FindRule({ std::string("stand.lethal.") + StyleName(a.feet.style) }, a_key);
 	}

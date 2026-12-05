@@ -29,6 +29,7 @@ namespace delirium
 		f("Collision.fRadius", colRadius_);
 		f("Collision.fHeight", colHeight_);
 		i("Collision.iMaxTriangles", static_cast<long long>(colMaxTris_));
+		i("Performance.iMaxActive", maxActive_);
 		b("Ragdoll.bTakeOver", takeOver_);
 		f("Ragdoll.fTorqueGain", gain_);
 		f("Ragdoll.fJointDamping", damp_);
@@ -84,6 +85,7 @@ namespace delirium
 		f("Bump.fPush", bumpPush_);
 		f("Bump.fRepeatAfter", bumpRepeat_);
 		b("Bodies.bCollide", bodies_);
+		b("Bodies.bRagdollCollide", ragdollCollide_);
 		f("Bodies.fSpeed", bodySpeed_);
 		f("Bodies.fStumbleSpeed", stumbleSpeed_);
 		f("Bodies.fPush", bodyPush_);
@@ -133,6 +135,7 @@ namespace delirium
 		f("Down.fFoetalChance", foetalChance_);
 		f("Down.fClutchChance", clutchChance_);
 
+		std::shared_lock         rl(rulesLock_);
 		std::vector<std::string> keys;
 		for (const auto& [k, r] : rules_) {
 			keys.push_back(k);
