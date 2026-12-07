@@ -1,5 +1,6 @@
 #include "collision.h"
 
+#include <RE/B/bhkShape.h>
 #include <RE/H/hkpBroadPhase.h>
 #include <RE/H/hkpBroadPhaseCastCollector.h>
 #include <RE/H/hkpBvTreeShape.h>
@@ -127,6 +128,44 @@ namespace delirium
 			}
 		}
 
+		// Map Skyrim Havok MATERIAL_ID to Delirium surface indices registered via nm_set_surface in engine.cpp:
+		// 0 default (stone/wood/dirt), 1 ice/glass, 2 snow/mud/sand/ash, 3 water/wet, 4 carpet/grass/cloth, 5 metal
+		std::uint8_t SurfaceOf(RE::MATERIAL_ID a_id)
+		{
+			using M = RE::MATERIAL_ID;
+			switch (a_id) {
+			case M::kIce:
+			case M::kIceForm:
+			case M::kGlass:
+			case M::kGlassStairs:
+				return 1;
+			case M::kSnow:
+			case M::kSnowStairs:
+			case M::kMud:
+			case M::kSand:
+			case M::kAsh:
+			case M::kGravel:
+				return 2;
+			case M::kWater:
+			case M::kWaterPuddle:
+				return 3;
+			case M::kCarpet:
+			case M::kGrass:
+			case M::kCloth:
+			case M::kDLC1DeerSkin:
+			case M::kDLC1SabreCatPelt:
+				return 4;
+			case M::kMetalLight:
+			case M::kMetalSolid:
+			case M::kMetalHeavy:
+			case M::kChainMetal:
+			case M::kChain:
+				return 5;
+			default:
+				return 0;
+			}
+		}
+
 		struct Gather
 		{
 			P            qmin, qmax;  // the query box, Havok space
@@ -137,6 +176,7 @@ namespace delirium
 			GatherStats& st;
 			std::vector<P>                             faceBuf;  // reused across Hull planes
 			std::vector<std::vector<RE::hkpShapeKey>>  keyBufs;  // one per recursion depth, reused across BVTree/MOPP shapes
+			std::uint8_t                               curMat{ 0 };
 
 			bool Full() const { return out.Count() >= maxTris; }
 			bool Overlaps(P lo, P hi) const
@@ -159,6 +199,7 @@ namespace delirium
 					out.pos.insert(out.pos.end(), { m.x, m.y, m.z });
 				}
 				out.idx.insert(out.idx.end(), { base, base + 1, base + 2 });
+				out.mat.push_back(curMat);
 			}
 			// a triangle whose outward side is away from `inside`
 			void TriOut(P a, P b, P c, P inside)
@@ -293,7 +334,15 @@ namespace delirium
                     }
                     const auto* child = c->GetChildShape(k, buf);
                     if (ShapeOk(child)) {
+                        const std::uint8_t prevMat = curMat;
+                        if (parent->userData) {
+                            const auto mid = parent->userData->GetMaterialID(k);
+                            if (mid != RE::MATERIAL_ID::kNone) {
+                                curMat = SurfaceOf(mid);
+                            }
+                        }
                         Walk(child, x, depth + 1);
+                        curMat = prevMat;
                     }
 				};
 				if (keys) {
@@ -313,6 +362,16 @@ namespace delirium
 				if (depth > 12 || Full()) {
 					return;
 				}
+				const std::uint8_t prevMat = curMat;
+				if (s->userData && s->userData->materialID != RE::MATERIAL_ID::kNone) {
+					curMat = SurfaceOf(s->userData->materialID);
+				}
+				struct MatRestore
+				{
+					std::uint8_t& slot;
+					std::uint8_t  prev;
+					~MatRestore() { slot = prev; }
+				} restore{ curMat, prevMat };
 				++st.shapes;
 				{
 					RE::hkAabb a;  // the whole shape outside the query: nothing to do
@@ -466,7 +525,10 @@ namespace delirium
 		if (a_out.idx.capacity() < pre * 3) {
 			a_out.idx.reserve(pre * 3);
 		}
-		Gather g{ c - P{ r, r, h }, c + P{ r, r, h }, P{ a_origin.x * s, a_origin.y * s, a_origin.z * s }, kUnit / s, a_maxTris, a_out, a_stats, {}, {} };
+		if (a_out.mat.capacity() < pre) {
+			a_out.mat.reserve(pre);
+		}
+		Gather g{ c - P{ r, r, h }, c + P{ r, r, h }, P{ a_origin.x * s, a_origin.y * s, a_origin.z * s }, kUnit / s, a_maxTris, a_out, a_stats, {}, {}, 0 };
 
 		RE::BSReadLockGuard lock(bhk->worldLock);
 		Collector           col;

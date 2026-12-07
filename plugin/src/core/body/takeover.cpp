@@ -27,6 +27,21 @@ namespace delirium
 			};
 			return find(a_root);
 		}
+
+		// Per-NPC muscle strength from armor rating and level: unarmored low-level ~0.92, heavy-armored veteran up to 1.35.
+		float ActorStrength(RE::Actor* a_actor)
+		{
+			if (!a_actor) {
+				return 1.0f;
+			}
+			float armor = 0.0f;
+			if (auto* av = a_actor->AsActorValueOwner()) {
+				armor = std::max(0.0f, av->GetActorValue(RE::ActorValue::kDamageResist));
+			}
+			const float level = static_cast<float>(a_actor->GetLevel());
+			const float s = 0.92f + 0.25f * std::min(armor / 400.0f, 1.0f) + 0.18f * std::min(level / 50.0f, 1.0f);
+			return std::clamp(s, 0.90f, 1.35f);
+		}
 	}
 
 	bool Engine::EvictOne(RE::Actor* a_for)
@@ -112,6 +127,7 @@ namespace delirium
 		act->comInPelvis = act->ref[0]->world.rotate.Transpose() * act->com->world.rotate;
 		// the NPC's size (race height, NPC weight scale): the body and the rig offsets are for a scale-1 skeleton
 		act->scale = std::clamp(act->ref[0]->world.scale, 0.3f, 3.0f);
+		act->hunched = Hunched(a_actor);
 		// a creature's body on her own bones (her limbs aren't a person's lengths); a person's: the rig at her scale
 		NmBuild* fit = act->looseBones ? FitCreature(*act, a_actor) : nullptr;
 		if (!fit) {
@@ -172,6 +188,13 @@ namespace delirium
 		if (dl.nm_agent_seed_tasks) {
 			dl.nm_agent_seed_tasks(act->agent, static_cast<std::uint32_t>(Rng()()) | 1u);
 		}
+		const float strength = ActorStrength(a_actor);
+		if (dl.nm_agent_set_strength) {
+			dl.nm_agent_set_strength(act->agent, strength);
+		}
+		if (helperOn_ && helper_ && dl.nm_agent_set_helper) {
+			dl.nm_agent_set_helper(act->agent, helper_);
+		}
 		{
 			// the agent starts in its build's standing stance: kept, each part in its parent's frame, for StandingLegs
 			std::array<V3, 21> rp;
@@ -187,6 +210,8 @@ namespace delirium
 				act->restRot[i] = Mul(Conj(rq[pa]), rq[i]);
 				act->restPos[i] = Rot(Conj(rq[pa]), Sub(rp[i], rp[pa]));
 			}
+			// standing forward in Delirium's local pelvis frame: lets FollowActor keep Skyrim's yaw aligned to our pelvis
+			act->pelvisFwdLocal = Rot(Conj(rq[0]), V3{ std::sin(heading), std::cos(heading), 0.0f });
 		}
 		dl.nm_agent_set_mode(act->agent, NM_MODE_LEAD);
 		// in the air (a fall, a jump) she goes in moving as her animation moved her: no stop dead. On the ground the
@@ -212,6 +237,7 @@ namespace delirium
 		// the posture the muscles and balance hold: the NPC's own pose, not the GTA character's stance (standing: her
 		// legs from the body's own stance, see StandingLegs)
 		{
+			SetIncomingPose(*act, pos, rot);
 			auto zp = pos;
 			auto zr = rot;
 			if (!a_takeover) {
@@ -234,8 +260,8 @@ namespace delirium
 		} else {
 			act->death = a_death;
 		}
-		logger::info("{:08X} '{}': active{}; scale {:.2}, pelvis at {:.2} m, head at {:.2} m, heading {:.2}", a_actor->GetFormID(), a_actor->GetName(),
-			a_takeover ? " (took over Skyrim's ragdoll)" : "", act->scale, pos[0].z, pos[kHead].z, heading);
+		logger::info("{:08X} '{}': active{}; scale {:.2}, strength {:.2}, pelvis at {:.2} m, head at {:.2} m, heading {:.2}", a_actor->GetFormID(), a_actor->GetName(),
+			a_takeover ? " (took over Skyrim's ragdoll)" : "", act->scale, strength, pos[0].z, pos[kHead].z, heading);
 		a_actorLock = std::unique_lock(act->mtx);
 		{
 			std::unique_lock wl(activeMapLock_);
@@ -314,8 +340,9 @@ namespace delirium
 			GatherStats st;
 			ok = GatherStatic(a_cell, a_center, origin, colRadius_, colHeight_, colMaxTris_, mesh, st);
 			if (ok && mesh.Count() > 0) {
+				const std::uint8_t* mats = mesh.mat.size() == mesh.Count() ? mesh.mat.data() : nullptr;
 				if (dl.nm_world_add_mesh(patch->world.get(), mesh.pos.data(), static_cast<std::int32_t>(mesh.pos.size() / 3), mesh.idx.data(),
-						static_cast<std::int32_t>(mesh.Count()), nullptr) < 0) {
+						static_cast<std::int32_t>(mesh.Count()), mats) < 0) {
 					logger::error("world mesh: {}", LastError());
 				}
 			}
@@ -432,7 +459,7 @@ namespace delirium
 	// recorded tracks: 100% falls, 0% with these legs)
 	void Engine::StandingLegs(const Active& a, std::array<V3, 21>& pos, std::array<Q, 21>& rot) const
 	{
-		if (!standingLegs_) {
+		if (!standingLegs_ || a.hunched) {
 			return;
 		}
 		for (std::size_t i = 1; i <= 6; ++i) {
@@ -462,6 +489,19 @@ namespace delirium
 			logger::error("zero pose: {}", LastError());
 			a.logged = true;
 		}
+	}
+
+	void Engine::SetIncomingPose(Active& a, const std::array<V3, 21>& pos, const std::array<Q, 21>& rot)
+	{
+		if (!dl.nm_agent_set_incoming_transforms) {
+			return;
+		}
+		std::array<float, 21 * 7> tf{};
+		for (std::size_t i = 0; i < 21; ++i) {
+			const float v[7]{ pos[i].x, pos[i].y, pos[i].z, rot[i].x, rot[i].y, rot[i].z, rot[i].w };
+			std::copy_n(v, 7, tf.begin() + static_cast<std::ptrdiff_t>(i * 7));
+		}
+		dl.nm_agent_set_incoming_transforms(a.agent, tf.data(), 21);
 	}
 
 	void Engine::ReleaseActive(Active& a, const char* a_why)

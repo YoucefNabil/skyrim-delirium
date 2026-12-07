@@ -1,6 +1,9 @@
 // The core's own patches and event sink, put back when it unloads: UpdateActor3DPosition, projectile impacts,
 // the hit event.
 #include "shared.h"
+#include <RE/H/hkbBlendingTransitionEffect.h>
+#include <RE/H/hkbClipGenerator.h>
+#include <RE/H/hkbGeneratorOutput.h>
 
 namespace delirium
 {
@@ -467,5 +470,637 @@ namespace delirium
 		}
 		std::scoped_lock l(g_impactLock);
 		g_impacts.clear();
+	}
+
+	// ---- Layer 2: native Havok ragdoll -> get-up transition smoothing (works for all NPCs, creatures, and get-up mods).
+	// Vanilla Skyrim's 0_master.hkx runs a jarring 2-phase get-up:
+	//   Phase 1 (MatchAndSendGetup, 0.50 s): PoweredRagdollMatching (maxForce=200, tau=0.80) violently snaps the ragdoll
+	//     into Frame 0 (a flat stretched-out T-shape) and GetUpTimerMod holds it frozen for 0.50 s before firing GetUpStart.
+	//   Phase 2 (GetUpFromRagdoll): GetUpStartHandler removes the ragdoll, hkbGetUpModifier aligns worldFromModel only
+	//     (leaving poseLocal to hard-cut!), and the get-up clip plays from t=0.
+	// Here we replace that 2-phase snap with a single continuous Havok-native pose blend (zero .hkx edits):
+	//   1) Shorten GetUpTimerMod (0.50 s -> 0.02 s, 1 frame) and mute PoweredRagdollMatching (maxForce=0, tau=0 on a
+	//      thread-safe stack copy) so the NPC NEVER snaps into a flat starfish on the floor.
+	//   2) Snapshot the exact final ragdoll pose from hkbCharacter::poseLocal + worldFromModel (already written in animation
+	//      local space by BShkbAnimationGraph::UpdateRagdoll every ragdoll frame).
+	//   3) When GetUpMod (hkbGetUpModifier) activates, advance the active *getup* clip past its static flat intro
+	//      (clamp(dur*0.16, 0.22, 0.34) s) so GetUpFromRagdoll starts directly in the early rising motion.
+	//   4) Inside hkbGetUpModifier::Modify (vtable[23]), C2-quintic blend a_output's kPose track over 0.42 s from the exact
+	//      snapshotted ragdoll pose (with bone 0 re-expressed in curWFM for 0.000 m / 0.0 deg world continuity on Frame 0)
+	//      into the live rising animation. Runs inside Havok itself before PoseToNodes, FSMP/CBPC, and rendering.
+	namespace
+	{
+		struct alignas(16) HkbPoweredRagdollControlsModifier : RE::hkbNode
+		{
+			bool          enable;                        // 48
+			std::uint8_t  pad49[7];                      // 49
+			float         maxForce;                      // 50
+			float         tau;                           // 54
+			float         damping;                       // 58
+			float         proportionalRecoveryVelocity;  // 5C
+			float         constantRecoveryVelocity;      // 60
+			std::uint32_t pad64[3];                      // 64
+			void*         bones;                         // 70
+			std::uint64_t worldFromModelModeData;        // 78
+			void*         boneWeights;                   // 80
+			std::uint64_t pad88;                         // 88
+		};
+		static_assert(sizeof(HkbPoweredRagdollControlsModifier) == 0x90);
+		static_assert(offsetof(HkbPoweredRagdollControlsModifier, maxForce) == 0x50);
+		static_assert(offsetof(HkbPoweredRagdollControlsModifier, boneWeights) == 0x80);
+
+		struct HkbTimerModifier : RE::hkbNode
+		{
+			bool          enable;            // 48
+			std::uint8_t  pad49[7];          // 49
+			float         alarmTimeSeconds;  // 50
+			std::uint32_t pad54;             // 54
+			std::int32_t  eventId;           // 58
+			std::uint32_t pad5C;             // 5C
+			void*         eventPayload;      // 60
+			float         secondsElapsed;    // 68
+			std::uint32_t pad6C;             // 6C
+		};
+		static_assert(sizeof(HkbTimerModifier) == 0x70);
+		static_assert(offsetof(HkbTimerModifier, alarmTimeSeconds) == 0x50);
+		static_assert(offsetof(HkbTimerModifier, secondsElapsed) == 0x68);
+
+		struct alignas(16) HkbGetUpModifier : RE::hkbNode
+		{
+			bool          enable;                   // 48
+			std::uint8_t  pad49[7];                 // 49
+			RE::hkVector4 groundNormal;             // 50
+			float         duration;                 // 60
+			float         alignWithGroundDuration;  // 64
+			std::int16_t  rootBoneIndex;            // 68
+			std::int16_t  otherBoneIndex;           // 6A
+			std::int16_t  anotherBoneIndex;         // 6C
+			std::uint16_t pad6E;                    // 6E
+			float         timeSinceBegin;           // 70
+			float         timeStep;                 // 74
+			bool          initNextModify;           // 78
+			std::uint8_t  pad79[7];                 // 79
+		};
+		static_assert(sizeof(HkbGetUpModifier) == 0x80);
+		static_assert(offsetof(HkbGetUpModifier, timeSinceBegin) == 0x70);
+		static_assert(offsetof(HkbGetUpModifier, initNextModify) == 0x78);
+
+		struct Qs
+		{
+			V3 t{};
+			Q  q{ 0.0f, 0.0f, 0.0f, 1.0f };
+			V3 s{ 1.0f, 1.0f, 1.0f };
+		};
+
+		Qs LoadQs(const RE::hkQsTransform& a)
+		{
+			const auto* tp = reinterpret_cast<const float*>(&a.translation);
+			const auto* qp = reinterpret_cast<const float*>(&a.rotation);
+			const auto* sp = reinterpret_cast<const float*>(&a.scale);
+			Q           q{ qp[0], qp[1], qp[2], qp[3] };
+			const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+			if (n > 1e-6f) {
+				q = { q.x / n, q.y / n, q.z / n, q.w / n };
+			} else {
+				q = { 0.0f, 0.0f, 0.0f, 1.0f };
+			}
+			return { { tp[0], tp[1], tp[2] }, q, { sp[0], sp[1], sp[2] } };
+		}
+
+		void StoreQs(RE::hkQsTransform& a_out, const Qs& a_in)
+		{
+			auto* tp = reinterpret_cast<float*>(&a_out.translation);
+			auto* qp = reinterpret_cast<float*>(&a_out.rotation);
+			auto* sp = reinterpret_cast<float*>(&a_out.scale);
+			tp[0] = a_in.t.x;
+			tp[1] = a_in.t.y;
+			tp[2] = a_in.t.z;
+			tp[3] = 0.0f;
+			qp[0] = a_in.q.x;
+			qp[1] = a_in.q.y;
+			qp[2] = a_in.q.z;
+			qp[3] = a_in.q.w;
+			sp[0] = a_in.s.x;
+			sp[1] = a_in.s.y;
+			sp[2] = a_in.s.z;
+			sp[3] = 0.0f;
+		}
+
+		Qs MulQs(const Qs& a, const Qs& b)
+		{
+			const V3 sb{ a.s.x * b.t.x, a.s.y * b.t.y, a.s.z * b.t.z };
+			return { Add(a.t, Rot(a.q, sb)), Mul(a.q, b.q), { a.s.x * b.s.x, a.s.y * b.s.y, a.s.z * b.s.z } };
+		}
+
+		Qs InvQs(const Qs& a)
+		{
+			const Q  iq = Conj(a.q);
+			const V3 is{ std::abs(a.s.x) > 1e-5f ? 1.0f / a.s.x : 1.0f, std::abs(a.s.y) > 1e-5f ? 1.0f / a.s.y : 1.0f,
+				std::abs(a.s.z) > 1e-5f ? 1.0f / a.s.z : 1.0f };
+			const V3 rt = Rot(iq, { -a.t.x, -a.t.y, -a.t.z });
+			return { { rt.x * is.x, rt.y * is.y, rt.z * is.z }, iq, is };
+		}
+
+		using BlendActivateFn = void (*)(RE::hkbBlendingTransitionEffect*, const RE::hkbContext&);
+		using ClipActivateFn = void (*)(RE::hkbClipGenerator*, const RE::hkbContext&);
+		using ClipUpdateFn = void (*)(RE::hkbClipGenerator*, const RE::hkbContext&, float);
+		using ClipDeactivateFn = void (*)(RE::hkbClipGenerator*, const RE::hkbContext&);
+		using TimerActivateFn = void (*)(HkbTimerModifier*, const RE::hkbContext&);
+		using PoweredModifyFn = void (*)(HkbPoweredRagdollControlsModifier*, const RE::hkbContext&, RE::hkbGeneratorOutput&);
+		using GetUpActivateFn = void (*)(HkbGetUpModifier*, const RE::hkbContext&);
+		using GetUpModifyFn = void (*)(HkbGetUpModifier*, const RE::hkbContext&, RE::hkbGeneratorOutput&);
+
+		std::uintptr_t*  g_blendSlot{};
+		BlendActivateFn  g_origBlendActivate{};
+		std::uintptr_t*  g_clipActSlot{};
+		ClipActivateFn   g_origClipActivate{};
+		std::uintptr_t*  g_clipUpdSlot{};
+		ClipUpdateFn     g_origClipUpdate{};
+		std::uintptr_t*  g_clipDeactSlot{};
+		ClipDeactivateFn g_origClipDeactivate{};
+		std::uintptr_t*  g_timerActSlot{};
+		TimerActivateFn  g_origTimerActivate{};
+		std::uintptr_t*  g_poweredSlot{};
+		PoweredModifyFn  g_origPoweredModify{};
+		std::uintptr_t*  g_getUpActSlot{};
+		GetUpActivateFn  g_origGetUpActivate{};
+		std::uintptr_t*  g_getUpModSlot{};
+		GetUpModifyFn    g_origGetUpModify{};
+		std::uintptr_t   g_bsGraphVt{};
+
+		constexpr float kGetUpBlendDur = 0.42f;
+
+		struct GetUpBlend
+		{
+			std::chrono::steady_clock::time_point started{};
+			bool                                  inGetUp{ false };
+			bool                                  hasSnap{ false };
+			bool                                  syncedFrame0{ false };
+			Qs                                    prevWFM{};
+			Qs                                    startRootWorld{};
+			std::vector<Qs>                       startPose;
+		};
+
+		std::mutex                                                                      g_getUpLock;
+		std::unordered_map<const RE::hkbCharacter*, GetUpBlend>                         g_getUpBlends;
+		std::unordered_map<const RE::hkbCharacter*, std::vector<RE::hkbClipGenerator*>> g_getUpClips;
+
+		// Exact upright worldFromModel that Actor::UpdateActor3DPosition (0x14069EB80) writes once GetUpStartHandler
+		// zeroes bhkCharacterController::pitch/roll (knockState == 6): pos = actor->GetPosition(), rot = RotZ(yaw).
+		Qs UprightActorWFM(RE::Actor* a_actor)
+		{
+			const auto    pos = a_actor->GetPosition();
+			const float   yaw = a_actor->GetAngleZ();
+			const float   c = std::cos(yaw);
+			const float   s = std::sin(yaw);
+			RE::NiMatrix3 m{};
+			m.entry[0][0] = c;
+			m.entry[0][1] = s;
+			m.entry[0][2] = 0.0f;
+			m.entry[1][0] = -s;
+			m.entry[1][1] = c;
+			m.entry[1][2] = 0.0f;
+			m.entry[2][0] = 0.0f;
+			m.entry[2][1] = 0.0f;
+			m.entry[2][2] = 1.0f;
+			return { { pos.x, pos.y, pos.z }, FromMat(m), { 1.0f, 1.0f, 1.0f } };
+		}
+
+		bool ContainsCI(const char* a_hay, const char* a_needle)
+		{
+			if (!a_hay || !a_needle) {
+				return false;
+			}
+			const std::size_t nLen = std::strlen(a_needle);
+			for (const char* p = a_hay; *p; ++p) {
+				std::size_t i = 0;
+				while (i < nLen && p[i] && std::tolower(static_cast<unsigned char>(p[i])) == std::tolower(static_cast<unsigned char>(a_needle[i]))) {
+					++i;
+				}
+				if (i == nLen) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// Resolve real BShkbAnimationGraph from hkbCharacter (skipping temporary pose-matching sub-graphs).
+		RE::BShkbAnimationGraph* GraphFromChar(const RE::hkbCharacter* a_ch)
+		{
+			if (!a_ch || !a_ch->behaviorGraph || !g_bsGraphVt) {
+				return nullptr;
+			}
+			auto* graph = reinterpret_cast<RE::BShkbAnimationGraph*>(
+				reinterpret_cast<std::uint8_t*>(const_cast<RE::hkbCharacter*>(a_ch)) - offsetof(RE::BShkbAnimationGraph, characterInstance));
+			const auto vt = *reinterpret_cast<const std::uintptr_t*>(graph);
+			if (vt != g_bsGraphVt) {
+				static std::atomic<bool> loggedVt{ false };
+				if (!loggedVt.exchange(true)) {
+					logger::warn("get-up hook: BShkbAnimationGraph vtable mismatch: got {:X}, expected {:X}", vt, g_bsGraphVt);
+				}
+				return nullptr;
+			}
+			if (graph->behaviorGraph != a_ch->behaviorGraph.get()) {
+				return nullptr;
+			}
+			return graph;
+		}
+
+		// Resolve living Actor + knockState from hkbContext::character.
+		RE::Actor* KnockedActor(const RE::hkbContext& a_ctx, RE::KNOCK_STATE_ENUM& a_outKnock, bool a_allowNormal = false)
+		{
+			a_outKnock = RE::KNOCK_STATE_ENUM::kNormal;
+			auto* graph = GraphFromChar(a_ctx.character);
+			if (!graph) {
+				return nullptr;
+			}
+			auto* actor = graph->holder;
+			if (!actor || actor->IsDead()) {
+				return nullptr;
+			}
+			auto* st = actor->AsActorState();
+			if (!st) {
+				return nullptr;
+			}
+			a_outKnock = st->GetKnockState();
+			if (!a_allowNormal && a_outKnock == RE::KNOCK_STATE_ENUM::kNormal) {
+				return nullptr;
+			}
+			return actor;
+		}
+
+		bool SnapshotRagdollPose(const RE::hkbCharacter* a_ch, GetUpBlend& a_b)
+		{
+			if (!a_ch || !a_ch->worldFromModel || !a_ch->poseLocal || a_ch->numPoseLocal <= 0 || a_ch->numPoseLocal > 512) {
+				return false;
+			}
+			const auto n = static_cast<std::size_t>(a_ch->numPoseLocal);
+			a_b.prevWFM = LoadQs(*a_ch->worldFromModel);
+			a_b.startPose.resize(n);
+			for (std::size_t i = 0; i < n; ++i) {
+				a_b.startPose[i] = LoadQs(a_ch->poseLocal[i]);
+			}
+			a_b.startRootWorld = MulQs(a_b.prevWFM, a_b.startPose[0]);
+			a_b.hasSnap = true;
+			return true;
+		}
+
+		void TimerActivateHook(HkbTimerModifier* a_self, const RE::hkbContext& a_ctx)
+		{
+			g_origTimerActivate(a_self, a_ctx);
+			if (!a_self) {
+				return;
+			}
+			const char* name = a_self->name.c_str();
+			if (!ContainsCI(name, "getup")) {
+				return;
+			}
+			RE::KNOCK_STATE_ENUM ks{};
+			auto*                actor = KnockedActor(a_ctx, ks, true);
+			if (!actor) {
+				return;
+			}
+			// Collapse Phase 1 (MatchAndSendGetup) to 1 frame (0.02 s) so the ragdoll never freezes into a flat T-shape.
+			const float origAlarm = a_self->alarmTimeSeconds;
+			a_self->alarmTimeSeconds = std::min(origAlarm, 0.02f);
+			{
+				const auto       now = std::chrono::steady_clock::now();
+				std::scoped_lock l(g_getUpLock);
+				std::erase_if(g_getUpBlends, [&](const auto& kv) { return now - kv.second.started > std::chrono::seconds(5); });
+				auto& b = g_getUpBlends[a_ctx.character];
+				b = GetUpBlend{};
+				b.started = now;
+				SnapshotRagdollPose(a_ctx.character, b);
+			}
+			logger::info("{:08X}: get-up timer '{}' (knock {}): alarm {:.2f} -> {:.2f} s (Phase 1 bypassed)", actor->GetFormID(),
+				name ? name : "?", static_cast<int>(ks), origAlarm, a_self->alarmTimeSeconds);
+		}
+
+		void PoweredModifyHook(HkbPoweredRagdollControlsModifier* a_self, const RE::hkbContext& a_ctx, RE::hkbGeneratorOutput& a_output)
+		{
+			if (!a_self || !a_ctx.character) {
+				g_origPoweredModify(a_self, a_ctx, a_output);
+				return;
+			}
+			const char* name = a_self->name.c_str();
+			if (!ContainsCI(name, "matching") && !ContainsCI(name, "getup")) {
+				g_origPoweredModify(a_self, a_ctx, a_output);
+				return;
+			}
+			bool            mute = false;
+			std::vector<Qs> snapPose;
+			{
+				std::scoped_lock l(g_getUpLock);
+				if (const auto it = g_getUpBlends.find(a_ctx.character); it != g_getUpBlends.end() && !it->second.inGetUp) {
+					const auto age = std::chrono::duration<float>(std::chrono::steady_clock::now() - it->second.started).count();
+					if (age < 1.0f) {
+						mute = true;
+						SnapshotRagdollPose(a_ctx.character, it->second);
+						snapPose = it->second.startPose;
+					}
+				}
+			}
+			if (!mute) {
+				g_origPoweredModify(a_self, a_ctx, a_output);
+				return;
+			}
+			// Mute PoweredRagdollMatching on a thread-safe stack copy so the ragdoll stays in its natural pose during the
+			// 1-frame MatchAndSendGetup handoff instead of yanking limbs outward into Frame 0's starfish pose.
+			alignas(16) std::byte raw[sizeof(HkbPoweredRagdollControlsModifier)];
+			std::memcpy(raw, a_self, sizeof(raw));
+			auto* copy = reinterpret_cast<HkbPoweredRagdollControlsModifier*>(raw);
+			copy->maxForce = 0.0f;
+			copy->tau = 0.0f;
+			g_origPoweredModify(copy, a_ctx, a_output);
+
+			// Also replace MatchAndSendGetup's kPose track with the live ragdoll pose so when BShkbAnimationGraph swaps
+			// this buffer into generatorOutputs[1] on the next 30 Hz tick, 60+ FPS interpolation never flashes Frame 0
+			// of GetUpPoseMatcher for a single frame.
+			if (!snapPose.empty() && a_output.tracks &&
+				a_output.tracks->masterHeader.numTracks > static_cast<std::int32_t>(RE::hkbGeneratorOutput::StandardTracks::kPose)) {
+				const auto& poseHdr = a_output.tracks->trackHeaders[static_cast<std::size_t>(RE::hkbGeneratorOutput::StandardTracks::kPose)];
+				if (poseHdr.numData > 0 && poseHdr.elementSizeBytes == sizeof(RE::hkQsTransform) &&
+					(static_cast<std::uint8_t>(poseHdr.flags) & static_cast<std::uint8_t>(RE::hkbGeneratorOutput::TrackFlag::kAdditivePose)) == 0) {
+					auto*             base = reinterpret_cast<std::uint8_t*>(a_output.tracks);
+					auto*             posePtr = reinterpret_cast<RE::hkQsTransform*>(base + poseHdr.dataOffset);
+					const std::size_t n = std::min<std::size_t>(static_cast<std::size_t>(poseHdr.numData), snapPose.size());
+					for (std::size_t i = 0; i < n; ++i) {
+						StoreQs(posePtr[i], snapPose[i]);
+					}
+				}
+			}
+		}
+
+		void GetUpActivateHook(HkbGetUpModifier* a_self, const RE::hkbContext& a_ctx)
+		{
+			g_origGetUpActivate(a_self, a_ctx);
+			if (!a_self || !a_ctx.character) {
+				return;
+			}
+			RE::KNOCK_STATE_ENUM ks{};
+			auto*                actor = KnockedActor(a_ctx, ks, false);
+			if (!actor) {
+				return;
+			}
+			std::vector<RE::hkbClipGenerator*> clips;
+			bool                               snapped = false;
+			{
+				const auto       now = std::chrono::steady_clock::now();
+				std::scoped_lock l(g_getUpLock);
+				auto&            b = g_getUpBlends[a_ctx.character];
+				b.started = now;
+				b.inGetUp = true;
+				b.syncedFrame0 = false;
+				// Refresh from character->poseLocal (still holds the final ragdoll pose before Generate runs).
+				snapped = SnapshotRagdollPose(a_ctx.character, b) || b.hasSnap;
+				if (const auto cit = g_getUpClips.find(a_ctx.character); cit != g_getUpClips.end()) {
+					clips = cit->second;
+				}
+			}
+			// Advance active get-up clip(s) past their static flat T-pose intro BEFORE Frame 0 generates.
+			float skipped = 0.0f;
+			const char* clipName = "none";
+			for (auto* clip : clips) {
+				if (!clip || !clip->binding || !clip->binding->animation || !clip->animationControl) {
+					continue;
+				}
+				const float dur = clip->binding->animation->duration;
+				if (dur <= 0.6f || clip->localTime >= 0.15f) {
+					continue;
+				}
+				const float skip = std::clamp(dur * 0.16f, 0.22f, 0.34f);
+				const float speed = std::max(clip->playbackSpeed, 0.25f);
+				g_origClipUpdate(clip, a_ctx, skip / speed);
+				skipped = clip->localTime;
+				clipName = clip->animationName.c_str() ? clip->animationName.c_str() : "?";
+			}
+			logger::info("{:08X}: get-up mod activate (knock {}, snap {}): clip '{}' advanced to {:.2f} s, blending over {:.2f} s",
+				actor->GetFormID(), static_cast<int>(ks), snapped, clipName, skipped, kGetUpBlendDur);
+		}
+
+		void GetUpModifyHook(HkbGetUpModifier* a_self, const RE::hkbContext& a_ctx, RE::hkbGeneratorOutput& a_output)
+		{
+			g_origGetUpModify(a_self, a_ctx, a_output);
+			if (!a_self || !a_ctx.character || !a_output.tracks) {
+				return;
+			}
+			const float t = a_self->timeSinceBegin;
+			if (t >= kGetUpBlendDur) {
+				std::scoped_lock l(g_getUpLock);
+				g_getUpBlends.erase(a_ctx.character);
+				return;
+			}
+			const auto* tracks = a_output.tracks;
+			if (tracks->masterHeader.numTracks <= static_cast<std::int32_t>(RE::hkbGeneratorOutput::StandardTracks::kPose)) {
+				return;
+			}
+			const auto& wfmHdr = tracks->trackHeaders[static_cast<std::size_t>(RE::hkbGeneratorOutput::StandardTracks::kWorldFromModel)];
+			const auto& poseHdr = tracks->trackHeaders[static_cast<std::size_t>(RE::hkbGeneratorOutput::StandardTracks::kPose)];
+			if (poseHdr.numData <= 0 || poseHdr.elementSizeBytes != sizeof(RE::hkQsTransform) ||
+				(static_cast<std::uint8_t>(poseHdr.flags) & static_cast<std::uint8_t>(RE::hkbGeneratorOutput::TrackFlag::kAdditivePose)) != 0) {
+				return;
+			}
+			auto*       base = reinterpret_cast<std::uint8_t*>(a_output.tracks);
+			auto*       curWfmPtr = reinterpret_cast<RE::hkQsTransform*>(base + wfmHdr.dataOffset);
+			auto*       posePtr = reinterpret_cast<RE::hkQsTransform*>(base + poseHdr.dataOffset);
+			const auto  numBones = static_cast<std::size_t>(poseHdr.numData);
+
+			std::scoped_lock l(g_getUpLock);
+			const auto       it = g_getUpBlends.find(a_ctx.character);
+			if (it == g_getUpBlends.end() || !it->second.inGetUp || !it->second.hasSnap || it->second.startPose.empty()) {
+				return;
+			}
+			auto& b = it->second;
+			RE::KNOCK_STATE_ENUM ks{};
+			auto*                actor = KnockedActor(a_ctx, ks, true);
+			Qs                   curWFM = LoadQs(*curWfmPtr);
+			const Qs             uprightWFM = actor ? UprightActorWFM(actor) : curWFM;
+			// On Frame 0, hkbGetUpModifier::modify's initNextModify block overwrites kWorldFromModel with a one-frame
+			// world-space alignment (shifted ~25 u and tilted differently) that Skyrim discards on Frame 1 because
+			// GetUpStartHandler already zeroed controller pitch/roll and UpdateActor3DPosition renders at uprightWFM.
+			// Replace Frame 0's kWorldFromModel with uprightWFM so bone 0 matches UpdateActor3DPosition on Frame 0 too.
+			const bool isFrame0 = !b.syncedFrame0;
+			if (isFrame0 && actor && wfmHdr.numData > 0 && wfmHdr.elementSizeBytes == sizeof(RE::hkQsTransform)) {
+				curWFM = uprightWFM;
+				StoreQs(*curWfmPtr, uprightWFM);
+			}
+			const V3    dw = Sub(curWFM.t, b.prevWFM.t);
+			const float wfmDist = std::sqrt(dw.x * dw.x + dw.y * dw.y + dw.z * dw.z);  // Skyrim game units (~70 per m)
+			const Qs    start0 = (wfmDist < 200.0f) ? MulQs(InvQs(curWFM), b.startRootWorld) : b.startPose[0];
+
+			const float u = std::clamp(t / kGetUpBlendDur, 0.0f, 1.0f);
+			const float s = u * u * u * (u * (u * 6.0f - 15.0f) + 10.0f);  // C2 quintic smootherstep (0 -> 1)
+			const float w = 1.0f - s;                                       // 1.0 at t=0 (ragdoll) -> 0.0 at t=blendDur (anim)
+
+			const std::size_t n = std::min(numBones, b.startPose.size());
+			for (std::size_t i = 0; i < n; ++i) {
+				const Qs anim = LoadQs(posePtr[i]);
+				const Qs src = (i == 0) ? start0 : b.startPose[i];
+				Qs       blended;
+				blended.t = { std::lerp(anim.t.x, src.t.x, w), std::lerp(anim.t.y, src.t.y, w), std::lerp(anim.t.z, src.t.z, w) };
+				blended.q = Slerp(anim.q, src.q, w);
+				blended.s = anim.s;
+				StoreQs(posePtr[i], blended);
+			}
+			if (isFrame0) {
+				b.syncedFrame0 = true;
+				// Sync BShkbAnimationGraph's double-buffered sibling output (generatorOutputs[1]) to this exact Frame-0
+				// blended pose + WFM so 60+ FPS interpolation never flashes MatchAndSendGetup's stale pose.
+				if (auto* graph = GraphFromChar(a_ctx.character)) {
+					for (auto* other : graph->generatorOutputs) {
+						if (!other || other == &a_output || !other->tracks) {
+							continue;
+						}
+						const auto* ot = other->tracks;
+						if (ot->masterHeader.numTracks <= static_cast<std::int32_t>(RE::hkbGeneratorOutput::StandardTracks::kPose)) {
+							continue;
+						}
+						const auto& oWfmHdr = ot->trackHeaders[static_cast<std::size_t>(RE::hkbGeneratorOutput::StandardTracks::kWorldFromModel)];
+						const auto& oPoseHdr = ot->trackHeaders[static_cast<std::size_t>(RE::hkbGeneratorOutput::StandardTracks::kPose)];
+						if (oPoseHdr.numData > 0 && oPoseHdr.elementSizeBytes == sizeof(RE::hkQsTransform)) {
+							auto*             obase = reinterpret_cast<std::uint8_t*>(other->tracks);
+							const std::size_t m = std::min<std::size_t>(n, static_cast<std::size_t>(oPoseHdr.numData));
+							std::memcpy(obase + oPoseHdr.dataOffset, posePtr, m * sizeof(RE::hkQsTransform));
+							if (oWfmHdr.numData > 0 && oWfmHdr.elementSizeBytes == sizeof(RE::hkQsTransform)) {
+								std::memcpy(obase + oWfmHdr.dataOffset, curWfmPtr, sizeof(RE::hkQsTransform));
+							}
+						}
+					}
+				}
+			}
+		}
+
+		void BlendActivateHook(RE::hkbBlendingTransitionEffect* a_self, const RE::hkbContext& a_ctx)
+		{
+			g_origBlendActivate(a_self, a_ctx);
+			RE::KNOCK_STATE_ENUM ks{};
+			auto*                actor = KnockedActor(a_ctx, ks, false);
+			if (!actor || !a_self || a_self->fromGenerator == a_self->toGenerator) {
+				return;
+			}
+			if (ks != RE::KNOCK_STATE_ENUM::kQueued && ks != RE::KNOCK_STATE_ENUM::kGetUp) {
+				return;
+			}
+			a_self->blendCurve = 0;  // BLEND_CURVE_SMOOTH (3t^2 - 2t^3)
+		}
+
+		void ClipActivateHook(RE::hkbClipGenerator* a_self, const RE::hkbContext& a_ctx)
+		{
+			g_origClipActivate(a_self, a_ctx);
+			if (!a_self || !a_self->binding || !a_self->binding->animation || !a_self->animationControl) {
+				return;
+			}
+			const char* name = a_self->animationName.c_str();
+			if (!ContainsCI(name, "getup")) {
+				return;
+			}
+			RE::KNOCK_STATE_ENUM ks{};
+			auto*                actor = KnockedActor(a_ctx, ks, false);
+			if (!actor) {
+				return;
+			}
+			const float dur = a_self->binding->animation->duration;
+			if (dur <= 0.4f) {
+				return;
+			}
+			{
+				std::scoped_lock l(g_getUpLock);
+				auto&            vec = g_getUpClips[a_ctx.character];
+				if (std::ranges::find(vec, a_self) == vec.end()) {
+					vec.push_back(a_self);
+				}
+			}
+			logger::info("{:08X}: get-up clip '{}' tracked (knock {}, dur {:.2f} s, localTime {:.2f} s)",
+				actor->GetFormID(), name, static_cast<int>(ks), dur, a_self->localTime);
+		}
+
+		void ClipDeactivateHook(RE::hkbClipGenerator* a_self, const RE::hkbContext& a_ctx)
+		{
+			if (a_self && a_ctx.character) {
+				const char* name = a_self->animationName.c_str();
+				if (ContainsCI(name, "getup")) {
+					std::scoped_lock l(g_getUpLock);
+					if (const auto it = g_getUpClips.find(a_ctx.character); it != g_getUpClips.end()) {
+						std::erase(it->second, a_self);
+						if (it->second.empty()) {
+							g_getUpClips.erase(it);
+						}
+					}
+				}
+			}
+			g_origClipDeactivate(a_self, a_ctx);
+		}
+
+		void ClipUpdateHook(RE::hkbClipGenerator* a_self, const RE::hkbContext& a_ctx, float a_dt)
+		{
+			g_origClipUpdate(a_self, a_ctx, a_dt);
+		}
+	}
+
+	void HookGetUp()
+	{
+		g_bsGraphVt = REL::Relocation<std::uintptr_t>{ RE::VTABLE_BShkbAnimationGraph[0] }.address();
+		logger::info("BShkbAnimationGraph vtable {:X}", g_bsGraphVt);
+
+		auto hookSlot = [](std::uintptr_t*& a_slot, auto& a_orig, std::uintptr_t a_vt, std::size_t a_idx, auto a_fn, const char* a_name) {
+			if (a_slot) {
+				return;
+			}
+			a_slot = reinterpret_cast<std::uintptr_t*>(a_vt) + a_idx;
+			a_orig = reinterpret_cast<std::remove_reference_t<decltype(a_orig)>>(*a_slot);
+			PatchSlot(a_slot, reinterpret_cast<std::uintptr_t>(a_fn));
+			logger::info("hooked {} (vtable {:X}[{}], was {:X})", a_name, a_vt, a_idx, reinterpret_cast<std::uintptr_t>(a_orig));
+		};
+
+		const auto vtBlend = REL::Relocation<std::uintptr_t>{ RE::VTABLE_hkbBlendingTransitionEffect[0] }.address();
+		const auto vtClip = REL::Relocation<std::uintptr_t>{ RE::VTABLE_hkbClipGenerator[0] }.address();
+		const auto vtTimer = REL::Relocation<std::uintptr_t>{ RE::VTABLE_hkbTimerModifier[0] }.address();
+		const auto vtPowered = REL::Relocation<std::uintptr_t>{ RE::VTABLE_hkbPoweredRagdollControlsModifier[0] }.address();
+		const auto vtGetUp = REL::Relocation<std::uintptr_t>{ RE::VTABLE_hkbGetUpModifier[0] }.address();
+
+		hookSlot(g_blendSlot, g_origBlendActivate, vtBlend, 4, &BlendActivateHook, "hkbBlendingTransitionEffect::Activate");
+		hookSlot(g_clipActSlot, g_origClipActivate, vtClip, 4, &ClipActivateHook, "hkbClipGenerator::Activate");
+		hookSlot(g_clipUpdSlot, g_origClipUpdate, vtClip, 5, &ClipUpdateHook, "hkbClipGenerator::Update");
+		hookSlot(g_clipDeactSlot, g_origClipDeactivate, vtClip, 7, &ClipDeactivateHook, "hkbClipGenerator::Deactivate");
+		hookSlot(g_timerActSlot, g_origTimerActivate, vtTimer, 4, &TimerActivateHook, "hkbTimerModifier::Activate");
+		hookSlot(g_poweredSlot, g_origPoweredModify, vtPowered, 23, &PoweredModifyHook, "hkbPoweredRagdollControlsModifier::Modify");
+		hookSlot(g_getUpActSlot, g_origGetUpActivate, vtGetUp, 4, &GetUpActivateHook, "hkbGetUpModifier::Activate");
+		hookSlot(g_getUpModSlot, g_origGetUpModify, vtGetUp, 23, &GetUpModifyHook, "hkbGetUpModifier::Modify");
+	}
+
+	void UnhookGetUp()
+	{
+		auto restore = [](std::uintptr_t*& a_slot, std::uintptr_t a_hook, std::uintptr_t a_orig, const char* a_name) {
+			if (!a_slot) {
+				return;
+			}
+			if (*a_slot == a_hook) {
+				PatchSlot(a_slot, a_orig);
+			} else {
+				HMODULE self{};
+				GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(a_hook), &self);
+				logger::warn("{} hooked over ours by another mod: this core stays loaded", a_name);
+			}
+			a_slot = nullptr;
+		};
+		restore(g_blendSlot, reinterpret_cast<std::uintptr_t>(&BlendActivateHook), reinterpret_cast<std::uintptr_t>(g_origBlendActivate),
+			"hkbBlendingTransitionEffect::Activate");
+		restore(g_clipActSlot, reinterpret_cast<std::uintptr_t>(&ClipActivateHook), reinterpret_cast<std::uintptr_t>(g_origClipActivate),
+			"hkbClipGenerator::Activate");
+		restore(g_clipUpdSlot, reinterpret_cast<std::uintptr_t>(&ClipUpdateHook), reinterpret_cast<std::uintptr_t>(g_origClipUpdate),
+			"hkbClipGenerator::Update");
+		restore(g_clipDeactSlot, reinterpret_cast<std::uintptr_t>(&ClipDeactivateHook), reinterpret_cast<std::uintptr_t>(g_origClipDeactivate),
+			"hkbClipGenerator::Deactivate");
+		restore(g_timerActSlot, reinterpret_cast<std::uintptr_t>(&TimerActivateHook), reinterpret_cast<std::uintptr_t>(g_origTimerActivate),
+			"hkbTimerModifier::Activate");
+		restore(g_poweredSlot, reinterpret_cast<std::uintptr_t>(&PoweredModifyHook), reinterpret_cast<std::uintptr_t>(g_origPoweredModify),
+			"hkbPoweredRagdollControlsModifier::Modify");
+		restore(g_getUpActSlot, reinterpret_cast<std::uintptr_t>(&GetUpActivateHook), reinterpret_cast<std::uintptr_t>(g_origGetUpActivate),
+			"hkbGetUpModifier::Activate");
+		restore(g_getUpModSlot, reinterpret_cast<std::uintptr_t>(&GetUpModifyHook), reinterpret_cast<std::uintptr_t>(g_origGetUpModify),
+			"hkbGetUpModifier::Modify");
+		std::scoped_lock l(g_getUpLock);
+		g_getUpBlends.clear();
+		g_getUpClips.clear();
 	}
 }

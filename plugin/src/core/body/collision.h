@@ -7,6 +7,7 @@ namespace delirium
 	{
 		std::vector<float>         pos;  // xyz per vertex
 		std::vector<std::uint32_t> idx;  // 3 per triangle
+		std::vector<std::uint8_t>  mat;  // 1 surface material ID per triangle (matches nm_set_surface)
 		std::size_t                Count() const { return idx.size() / 3; }
 	};
 

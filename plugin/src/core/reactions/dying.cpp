@@ -49,6 +49,23 @@ namespace delirium
 			t_ourKill = nullptr;
 		}
 
+		void GoLimp(NmAgent* a_agent, NmWorld* a_world, const char* a_mask = nullptr)
+		{
+			if (!a_mask) {
+				dl.nm_msg_begin(a_agent, "stopAllBehaviours");
+				dl.nm_msg_send(a_agent, a_world);
+			}
+			dl.nm_msg_begin(a_agent, "bodyRelax");
+			dl.nm_msg_set_bool(a_agent, "start", 1);
+			if (a_mask) {
+				dl.nm_msg_set_string(a_agent, "mask", a_mask);
+			}
+			dl.nm_msg_set_float(a_agent, "relaxation", 100.0f);
+			dl.nm_msg_set_float(a_agent, "damping", 1.0f);
+			dl.nm_msg_set_bool(a_agent, "holdPose", 0);
+			dl.nm_msg_send(a_agent, a_world);
+		}
+
 		struct KillingHit
 		{
 			int         part{};
@@ -120,6 +137,61 @@ namespace delirium
 		return std::ranges::find(g_pinned, a_actor->GetFormID()) != g_pinned.end();
 	}
 
+	std::uint32_t Engine::ScanSevered(const Active& a, RE::Actor* a_actor) const
+	{
+		std::uint32_t mask = 0;
+		if (a_actor && a_actor->IsLimbGone(RE::BGSBodyPartDefs::LIMB_ENUM::kHead)) {
+			mask |= kHeadSeverMask;
+		}
+		const float worldFloor = 0.05f * std::max(a.scale, 0.25f);
+		for (std::size_t i = 0; i < 21; ++i) {
+			const auto* n = a.ref[i];
+			if (n && (n->local.scale < 0.05f || n->world.scale < worldFloor)) {
+				mask |= (1u << i);
+			}
+		}
+		// propagate down the part hierarchy (kParent[i] < i for every i > 0)
+		for (std::size_t i = 1; i < 21; ++i) {
+			if (kParent[i] >= 0 && (mask & (1u << static_cast<std::size_t>(kParent[i])))) {
+				mask |= (1u << i);
+			}
+		}
+		return mask;
+	}
+
+	void Engine::HandleDismemberment(Active& a, RE::Actor* a_actor)
+	{
+		const std::uint32_t prev = a.severed;
+		const std::uint32_t cur = ScanSevered(a, a_actor);
+		a.severed = cur;
+		const bool fatal = (cur & kFatalSeverMask) != 0;
+		if (cur != prev) {
+			logger::info("{:08X}: dismembered (parts 0x{:06X}{})", a_actor->GetFormID(), cur, fatal ? ", fatal" : "");
+		}
+		if (!a.death) {
+			return;
+		}
+		if (fatal && (a.IsPinned() || a.airDeath || (cur & kFatalSeverMask) != (prev & kFatalSeverMask))) {
+			a.collapseAt = -1.0f;
+			a.airDeath = false;
+			if (a.IsPinned()) {
+				Unpin(a, "dismembered");
+			}
+			StopEnv(a, true);
+			a.ground.Stop();
+			a.ground.dying = true;
+			a.ground.ended = true;
+			GoLimp(a.agent, a.world);
+			return;
+		}
+		if ((cur & kLeftArmMask) && !(prev & kLeftArmMask)) {
+			GoLimp(a.agent, a.world, "la");
+		}
+		if ((cur & kRightArmMask) && !(prev & kRightArmMask)) {
+			GoLimp(a.agent, a.world, "ra");
+		}
+	}
+
 	bool Engine::OnKill(RE::Actor* a_actor, RE::Actor* a_attacker, float a_damage, bool a_sendEvent, bool)
 	{
 		if (!a_actor || a_actor == t_ourKill || !ready_ || a_actor->IsPlayerRef()) {
@@ -146,21 +218,26 @@ namespace delirium
 				}
 			}
 			if (act) {
-				// down, thrown or dying already: she dies as it plays (update.cpp), only without a canned death animation
-				pin = act->phase == Active::Phase::Upright && !act->death;
+				// down, thrown, dying or fatally dismembered already: she dies as it plays, without pinning upright
+				act->severed = ScanSevered(*act, a_actor);
+				pin = act->phase == Active::Phase::Upright && !act->death && !(act->severed & kFatalSeverMask);
 			} else {
-				// people on their feet only: one already in a ragdoll (knocked down, paralysed) dies as she lies
+				// people on their feet only: one already in a ragdoll, killmove or decapitated dies at once
 				if (!Eligible(a_actor, "killing blow", false)) {
 					return false;
 				}
-				if (a_actor->IsInRagdollState() || a_actor->IsInKillMove()) {
-					logger::info("{:08X}: killing blow in a ragdoll or killmove: dies at once", id);
+				if (a_actor->IsInRagdollState() || a_actor->IsInKillMove() || a_actor->IsLimbGone(RE::BGSBodyPartDefs::LIMB_ENUM::kHead)) {
+					logger::info("{:08X}: killing blow in a ragdoll, killmove or decapitated: dies at once", id);
 					return false;
 				}
 				act = Activate(a_actor, al, false);
 				if (!act) {
 					logger::info("{:08X}: killing blow: Delirium can't take her, Skyrim's own death", id);
 					return false;
+				}
+				act->severed = ScanSevered(*act, a_actor);
+				if (act->severed & kFatalSeverMask) {
+					pin = false;
 				}
 			}
 			if (pin) {
@@ -198,6 +275,18 @@ namespace delirium
 		if (auto act = FindActive(a_actor)) {
 			std::scoped_lock al(act->mtx);
 			if (!act->released && act->IsPinned() && !act->heldDeath) {
+				act->severed = ScanSevered(*act, a_actor);
+				if (act->severed & kFatalSeverMask) {
+					act->death = true;
+					act->collapseAt = -1.0f;
+					Unpin(*act, "dismembered");
+					StopEnv(*act, true);
+					act->ground.Stop();
+					act->ground.dying = true;
+					act->ground.ended = true;
+					GoLimp(act->agent, act->world);
+					return;
+				}
 				act->heldDeath = true;
 				StartShot(*act, a_actor, a_killer);
 			}
@@ -284,6 +373,18 @@ namespace delirium
 
 	void Engine::StartDying(Active& a, const V3& a_moving, bool a_held)
 	{
+		if (auto self = a.actor.get()) {
+			a.severed = ScanSevered(a, self.get());
+		}
+		if (a.severed & kFatalSeverMask) {
+			StopEnv(a, true);
+			a.ground.Stop();
+			a.ground.dying = true;
+			a.ground.ended = true;
+			GoLimp(a.agent, a.world);
+			logger::info("  dying: dismembered (parts 0x{:06X}), straight limp", a.severed);
+			return;
+		}
 		// the reaction table: die.held(.element) after dying on her feet, else die.element, die.type, die (her last blow);
 		// by default from [Deaths]
 		const std::string el = ElementName(a.lastElement);

@@ -16,11 +16,13 @@ namespace delirium
 		s("Data.sGTAFile", fredPath_);
 		s("Data.sCharacter", buildPath_);
 		s("Data.sRig", rigPath_);
+		s("Data.sHelper", helperPath_);
 		i("Test.iPushKey", pushKey_);
 		i("Test.iReleaseKey", releaseKey_);
 		f("Test.fPush", push_);
 		b("Test.bAutoRelease", autoRelease_);
 		b("Test.bFollowAnimation", followAnimation_);
+		b("Test.bBalanceHelper", helperOn_);
 		b("Test.bRecordPoses", recordPoses_);
 		b("Test.bTrace", trace_);
 		b("Test.bStandingLegs", standingLegs_);

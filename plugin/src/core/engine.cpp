@@ -105,6 +105,19 @@ namespace delirium
 		}
 		usingGta_ = gta;
 		dl.nm_set_task_param("NMShot_Standing", "*", "shotMaxSteps", static_cast<float>(maxSteps_));
+		if (dl.nm_set_carry_pushes) {
+			dl.nm_set_carry_pushes(1);
+		}
+		if (dl.nm_set_surface) {
+			// Surface material table matching body/collision.cpp SurfaceOf():
+			// 0 default (stone/wood/dirt), 1 ice/glass, 2 snow/mud/sand, 3 water/wet, 4 carpet/grass/cloth, 5 metal
+			dl.nm_set_surface(0, 1.00f, 0.10f);
+			dl.nm_set_surface(1, 0.28f, 0.14f);
+			dl.nm_set_surface(2, 0.65f, 0.04f);
+			dl.nm_set_surface(3, 0.35f, 0.06f);
+			dl.nm_set_surface(4, 1.25f, 0.04f);
+			dl.nm_set_surface(5, 0.78f, 0.22f);
+		}
 		build_ =dl.nm_build_from_character(text.c_str());
 		if (!build_) {
 			logger::error("body {}: {}", buildPath_, LastError());
@@ -145,6 +158,14 @@ namespace delirium
 			logger::error("rig {}: {} parts, want 21", rigPath_, n);
 			return false;
 		}
+		if (!helperPath_.empty() && std::filesystem::exists(helperPath_) && dl.nm_helper_load) {
+			helper_ = dl.nm_helper_load(helperPath_.c_str());
+			if (helper_) {
+				logger::info("balance helper loaded: {} ({})", helperPath_, helperOn_ ? "on" : "off");
+			} else {
+				logger::warn("balance helper {}: {}", helperPath_, LastError());
+			}
+		}
 		ready_ = true;
 		if (auto* ui = RE::UI::GetSingleton(); ui && !g_loadSinkOn) {
 			ui->AddEventSink<RE::MenuOpenCloseEvent>(&g_loadSink);
@@ -152,6 +173,7 @@ namespace delirium
 		}
 		HookArrows();
 		HookPresent();
+		HookGetUp();
 		NoKillMoves();
 		logger::info("ready: {} on body {}, rig {} (build faces {:.2} rad)", usingGta_ ? fredPath_ : std::string("own character"), buildPath_, rigPath_, rigYaw_);
 		return true;
@@ -203,6 +225,16 @@ namespace delirium
 		std::scoped_lock l(lock_);  // the menu calls this on the render thread
 		if (has("Test.bTrace")) {
 			g_trace_.store(trace_, std::memory_order_relaxed);
+		}
+		if (has("Test.bBalanceHelper") && dl.nm_agent_set_helper) {
+			const NmHelper* h = helperOn_ ? helper_ : nullptr;
+			for (auto& act : SnapshotActive()) {
+				std::scoped_lock al(act->mtx);
+				if (!act->released && act->agent) {
+					dl.nm_agent_set_helper(act->agent, h);
+				}
+			}
+			logger::info("balance helper {}", h ? "enabled" : (helper_ ? "disabled" : "unavailable (no file loaded)"));
 		}
 		if (has("Hits.iMaxSteps")) {
 			dl.nm_set_task_param("NMShot_Standing", "*", "shotMaxSteps", static_cast<float>(maxSteps_));
@@ -323,6 +355,13 @@ namespace delirium
 		world::Leave();
 		UnhookUpdate3D();
 		UnhookPresent();
+		UnhookGetUp();
+		if (helper_) {
+			if (dl.nm_helper_destroy) {
+				dl.nm_helper_destroy(helper_);
+			}
+			helper_ = nullptr;
+		}
 		if (build_) {
 			dl.nm_build_destroy(build_);
 			build_ = nullptr;

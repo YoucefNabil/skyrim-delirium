@@ -91,13 +91,20 @@ namespace delirium
 		}
 		std::scoped_lock al(act->mtx);
 		auto&            a = *act;
-		if (a.released || !a.HasKnock()) {
+		if (a.released) {
 			return;
 		}
 		{
 			auto* top = a_actor->Get3D(false);
 			if (!top || !Same3D(a, a_actor)) {
 				return;  // a new 3D: our bones are the old one's (AfterAnimation lets her go)
+			}
+			if (!a.HasKnock()) {
+				// Upright: Skyrim's UpdateActor3DPosition just moved the 3D root after Show(). Shift ShownPose rigidly
+				// with the new root transform so skinned meshes stay locked to live bones, rigid attachments, and FSMP.
+				const RE::NiTransform newTop = top->parent ? (top->parent->world * top->local) : top->local;
+				ShiftShown(a, newTop, false);
+				return;
 			}
 			struct TraceAfter
 			{
@@ -106,7 +113,6 @@ namespace delirium
 				RE::Actor* act;
 				~TraceAfter() { e->Trace(a, act, "root move"); }
 			} traceAfter{ this, a, a_actor };
-			RE::NiUpdateData ud{};
 			ClearJointFixOffset(a.ref[0], a.com);  // again: it can run between the pose copy and here
 			if (!a.IsTorqueMode() && a.IsRagdolled() && a.haveCom) {
 				// lead-in: ours moved toward Skyrim's COM, straight from its body (bone = body * (mapR, mapT)^-1)
@@ -126,23 +132,24 @@ namespace delirium
 					if (a.haveSkyCom) {
 						// Skyrim's own pose copy draws COM a steady ~4 cm up from its body (seen in game, cause unknown), and
 						// draws it so after the lead-in: the lead-in ends on its position, not the body's
-						top->UpdateWorldData(&ud);
+						const RE::NiTransform skyTop = top->parent ? (top->parent->world * top->local) : top->local;
+						RE::NiTransform       skyParent = skyTop;
 						std::vector<RE::NiAVObject*> up;
 						for (auto* n = a.com->parent; n && n != top; n = n->parent) {
 							up.push_back(n);
 						}
 						for (auto it = up.rbegin(); it != up.rend(); ++it) {
-							(*it)->UpdateWorldData(&ud);
+							skyParent = skyParent * (*it)->local;
 						}
-						const RE::NiTransform sky = a.com->parent->world * a.skyComLocal;
+						const RE::NiTransform sky = skyParent * a.skyComLocal;
 						if (trace_) {
 							const RE::NiPoint3 d = (sky.translate - RE::NiPoint3(np.x, np.y, np.z)) * kUnit;
-							const RE::NiPoint3 dl = top->world.rotate.Transpose() * d;
-							logger::info("    lag {:.3f} lead: Skyrim's COM vs body t1 {:.3f} m (top frame {:.3f} {:.3f} {:.3f}), top scale {:.3f}", a.age, d.Length(), dl.x, dl.y, dl.z,
-								top->world.scale);
+							const RE::NiPoint3 dLocal = skyTop.rotate.Transpose() * d;
+							logger::info("    lag {:.3f} lead: Skyrim's COM vs body t1 {:.3f} m (top frame {:.3f} {:.3f} {:.3f}), top scale {:.3f}", a.age, d.Length(), dLocal.x, dLocal.y, dLocal.z,
+								skyTop.scale);
 							logger::info("    blend {:.3f} s {:.2f}: ours {:.1f} {:.1f} {:.1f} sky {:.1f} {:.1f} {:.1f} top {:.1f} {:.1f} {:.1f}", a.age, s, a.comWorld.translate.x,
-								a.comWorld.translate.y, a.comWorld.translate.z, sky.translate.x, sky.translate.y, sky.translate.z, top->world.translate.x, top->world.translate.y,
-								top->world.translate.z);
+								a.comWorld.translate.y, a.comWorld.translate.z, sky.translate.x, sky.translate.y, sky.translate.z, skyTop.translate.x, skyTop.translate.y,
+								skyTop.translate.z);
 						}
 						np = { sky.translate.x, sky.translate.y, sky.translate.z };
 					}
@@ -154,16 +161,18 @@ namespace delirium
 			}
 			if (a.IsTorqueMode()) {
 				// Skyrim's ragdoll poses the bones: its pose copy set them for the top node it has only just put on the
-				// body, so COM's world is taken under that top node, then kept while ours glides after it
-				top->UpdateWorldData(&ud);
+				// body, so COM's world is taken under that top node read-only (never mutate live ->world in torque mode
+				// while ShownPose is off and render threads read live bone worlds)
+				const RE::NiTransform skyTop = top->parent ? (top->parent->world * top->local) : top->local;
+				RE::NiTransform       skyParent = skyTop;
 				std::vector<RE::NiAVObject*> up;
 				for (auto* n = a.com->parent; n && n != top; n = n->parent) {
 					up.push_back(n);
 				}
 				for (auto it = up.rbegin(); it != up.rend(); ++it) {
-					(*it)->UpdateWorldData(&ud);
+					skyParent = skyParent * (*it)->local;
 				}
-				a.comWorld = a.com->parent->world * a.com->local;
+				a.comWorld = skyParent * a.com->local;
 				if (trace_ && a.age - a.ragdollAge < 0.45f) {
 					// trace: which body state Skyrim's pose copy drew COM from (t1 = after the last step, t0 = before it)
 					for (const auto& b : a.sky.bodies) {
@@ -182,10 +191,10 @@ namespace delirium
 						const auto  p1 = bonePos(reinterpret_cast<const float*>(&st.centerOfMass1), reinterpret_cast<const float*>(&st.rotation1));
 						const auto  p0 = bonePos(reinterpret_cast<const float*>(&st.centerOfMass0), reinterpret_cast<const float*>(&st.rotation0));
 						const auto* tt = reinterpret_cast<const float*>(&st.centerOfMass0);
-						const RE::NiPoint3 dl = top->world.rotate.Transpose() * ((a.comWorld.translate - p1) * kUnit);
+						const RE::NiPoint3 dLocal = skyTop.rotate.Transpose() * ((a.comWorld.translate - p1) * kUnit);
 						logger::info("    lag {:.3f}: drawn COM to body t1 {:.3f} m (top frame {:.3f} {:.3f} {:.3f}), to t0 {:.3f} m, t1-t0 {:.3f} m, top scale {:.3f}", a.age,
-							(a.comWorld.translate - p1).Length() * kUnit, dl.x, dl.y, dl.z, (a.comWorld.translate - p0).Length() * kUnit, (p1 - p0).Length() * kUnit,
-							top->world.scale);
+							(a.comWorld.translate - p1).Length() * kUnit, dLocal.x, dLocal.y, dLocal.z, (a.comWorld.translate - p0).Length() * kUnit, (p1 - p0).Length() * kUnit,
+							skyTop.scale);
 						(void)tt;
 						{
 							// trace: every node from the top down to the pelvis (local translation, game units)
@@ -216,27 +225,37 @@ namespace delirium
 				}
 			}
 			// 1. the top node glides after Skyrim's instead of jumping (FSMP and SMP gear simulate relative to it)
-			SmoothRoot(a, a_actor);
+			const bool      writeWorld = !a.IsTorqueMode();
+			RE::NiTransform smoothTop = top->parent ? (top->parent->world * top->local) : top->local;
+			SmoothRoot(a, a_actor, writeWorld, &smoothTop);
 			if (!a.haveCom && !a.IsTorqueMode()) {
 				return;
 			}
-			// 2. the nodes between it and COM, refreshed from it (only those: the bones must not move even for a moment)
+			// 2. the nodes between it and COM, computed from smoothTop (in torque mode, locals only: Skyrim's own
+			//    UpdateDownwardPass refreshes live ->world cleanly on the main thread)
 			std::vector<RE::NiAVObject*> chain;
 			for (auto* n = a.com->parent; n && n != top; n = n->parent) {
 				chain.push_back(n);
 			}
+			RE::NiTransform pw = smoothTop;
 			for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-				(*it)->UpdateWorldData(&ud);
+				pw = pw * (*it)->local;
+				if (writeWorld) {
+					(*it)->world = pw;
+				}
 			}
 			// 3. COM keeps the world transform the last pose copy gave it, and with it every bone below
-			const auto& pw = a.com->parent->world;
 			const auto  before = pw.rotate * (a.com->local.translate * pw.scale) + pw.translate;
 			const float off = (before - a.comWorld.translate).Length();
 			const auto  inv = pw.rotate.Transpose();
 			a.com->local.rotate = inv * a.comWorld.rotate;
 			a.com->local.translate = (inv * (a.comWorld.translate - pw.translate)) / pw.scale;
 			a.com->local.scale = a.comWorld.scale / pw.scale;
-			a.com->world = a.comWorld;
+			if (writeWorld) {
+				a.com->world = a.comWorld;
+				// Keep ShownPose locked to the blended/held COM (and SmoothRoot top) without reading live child locals.
+				ShiftShown(a, smoothTop, true);
+			}
 			a.maxRootFix = std::max(a.maxRootFix, off);
 			if (off > 1.0f && a.rootFixLog < 10) {
 				++a.rootFixLog;
@@ -297,6 +316,14 @@ namespace delirium
 				a.burnUntil = a.shockUntil = a.chillUntil = -1.0f;
 				a.blend = 1.0f;
 				a.blendingOut = false;
+				a.deadBlend.Stop();
+				if (a.preRecovering) {
+					a.preRecovering = false;
+					a.preRecover = 0.0f;
+					if (dl.nm_agent_set_active_pose) {
+						dl.nm_agent_set_active_pose(a.agent, nullptr, 0.0f, 0.0f);
+					}
+				}
 				a.settled = 0.0f;
 				const bool held = a.heldDeath || pinned;
 				if (midAir) {
@@ -339,6 +366,7 @@ namespace delirium
 					}
 				}
 			}
+			HandleDismemberment(a, a_actor);
 			const float dt = std::clamp(a_delta, 0.0f, 0.1f);
 			++a.calls;
 			a.dtSum += a_delta;
@@ -584,7 +612,9 @@ namespace delirium
 					}
 				});
 			} else if (!a.HasKnock()) {
-				FollowActor(a, a_actor);
+				if (!a.deadBlend.Active()) {
+					FollowActor(a, a_actor, dt);
+				}
 				HoldCombat(a, a_actor, dt);
 			}
 			if (a.HasKnock() && static_cast<int>(a.age) != static_cast<int>(a.age - dt)) {
@@ -619,17 +649,70 @@ namespace delirium
 				a.maxSpeed = 0;
 				a.maxRootLag = 0;
 			}
-			// back to Skyrim's animation once it has caught itself and stood still
-			a.calm = (balancing && !fallen && ke < 2.0f && a.sincePush > 1.0f && !a.HasKnock() && a.burnUntil < 0.0f && a.shockUntil < 0.0f && a.chillUntil < 0.0f) ? a.calm + dt : 0.0f;
+			// physical activePose pre-recovery (GTA IV / RDR2 style): once upright balance stabilizes, smoothly muscle the
+			// upper body ("ub") back toward Skyrim's live stance while bodyBalance still balances the legs, then Dead-Blend out
+			const bool canPreRecover = autoRelease_ && followAnimation_ && dl.nm_agent_set_active_pose != nullptr &&
+			                           balancing && !fallen && !a.HasKnock() && !a.deadBlend.Active() && !a.blendingOut &&
+			                           !a.skyStagger && a.severed == 0 && a.sincePush > 0.55f && ke < 3.0f &&
+			                           a.burnUntil < 0.0f && a.shockUntil < 0.0f && a.chillUntil < 0.0f;
+			if (canPreRecover) {
+				if (!a.preRecovering) {
+					a.preRecovering = true;
+					a.preRecover = 0.0f;
+					logger::info("{:08X}: pre-recovery: activePose upper body into Skyrim stance (KE {:.2f})", a_actor->GetFormID(), ke);
+				}
+				a.preRecover += dt;
+				const float t = std::clamp(a.preRecover / 0.55f, 0.0f, 1.0f);
+				const float w = t * t * (3.0f - 2.0f * t) * 0.90f;
+				dl.nm_agent_set_active_pose(a.agent, "ub", w, 12.5f);
+				const float poseErr = dl.nm_agent_pose_error ? dl.nm_agent_pose_error(a.agent, "ub") : 1.0f;
+				if (ke < 1.8f && a.preRecover >= 0.35f && (poseErr < 0.22f || a.preRecover >= 0.85f)) {
+					a.preRecovering = false;
+					a.preRecover = 0.0f;
+					dl.nm_agent_set_active_pose(a.agent, nullptr, 0.0f, 0.0f);
+					float horizMeters = 0.0f;
+					if (a.deadBlend.havePrev) {
+						const auto d = a.deadBlend.prevComPos - a_actor->GetPosition();
+						horizMeters = std::sqrt(d.x * d.x + d.y * d.y) * kUnit;
+					}
+					const float dur = std::clamp(0.24f + 0.35f * std::max(poseErr, 0.0f) + 0.45f * horizMeters, 0.24f, 0.55f);
+					StartDeadBlend(a, dur, 0.12f);
+					a.blendingOut = true;
+					logger::info("{:08X}: standing recovery: dead-blending over {:.2f} s (KE {:.2f}, poseErr {:.2f} rad, offset {:.2f} m)",
+						a_actor->GetFormID(), a.deadBlend.TotalDuration(), ke, poseErr, horizMeters);
+				}
+			} else if (a.preRecovering) {
+				a.preRecovering = false;
+				a.preRecover = 0.0f;
+				if (dl.nm_agent_set_active_pose) {
+					dl.nm_agent_set_active_pose(a.agent, nullptr, 0.0f, 0.0f);
+				}
+			}
+			// fallback calm timer (when followAnimation_ is off, or an arm is severed): dead-blend once still
+			const bool isCalm = balancing && !fallen && ke < 2.0f && a.sincePush > 0.8f && !a.HasKnock() && a.burnUntil < 0.0f && a.shockUntil < 0.0f && a.chillUntil < 0.0f;
+			a.calm = isCalm ? a.calm + dt * (ke < 0.5f ? 1.8f : 1.0f) : 0.0f;
 			// lying still in Skyrim's ragdoll: let go, Skyrim gets up from this pose on its own
 			// (a corpse is held for good: it keeps moving in Delirium until it is really still, so the hold doesn't freeze a slide)
 			a.settled = (a.IsRagdolled() && !a.IsPinned() && ke < (a.death ? 0.05f : 1.0f) && (!a.death || a.ground.ended) && !a.ground.Busy()) ? a.settled + dt : 0.0f;
-			// not while Skyrim's own stagger still runs underneath (the flag itself is ours while held, body/hold.cpp): its clip would show in the fade (Delirium plays the stagger,
-			// Skyrim keeps only its gameplay: the interrupted attack and the staggered state)
-			if (autoRelease_ && a.calm > 1.5f && !a.blendingOut && !a.skyStagger) {
-				a.blendingOut = true;  // fade back into Skyrim's animation over kBlendOut, physics still running
+			// not while Skyrim's own stagger still runs underneath (the flag itself is ours while held, body/hold.cpp): its clip would show in the blend
+			if (autoRelease_ && a.calm > 1.35f && !a.preRecovering && !a.deadBlend.Active() && !a.blendingOut && !a.skyStagger) {
+				float horizMeters = 0.0f;
+				if (a.deadBlend.havePrev) {
+					const auto d = a.deadBlend.prevComPos - a_actor->GetPosition();
+					horizMeters = std::sqrt(d.x * d.x + d.y * d.y) * kUnit;
+				}
+				const float dur = std::clamp(0.30f + 0.10f * std::min(ke, 2.0f) + 0.50f * horizMeters, 0.30f, 0.65f);
+				StartDeadBlend(a, dur, 0.12f);
+				a.blendingOut = true;
+				logger::info("{:08X}: standing recovery: dead-blending over {:.2f} s (KE {:.2f}, offset {:.2f} m)", a_actor->GetFormID(), a.deadBlend.TotalDuration(), ke, horizMeters);
 			}
-			if (a.blendingOut) {
+			if (a.deadBlend.Active()) {
+				a.deadBlend.Step(dt);
+				if (a.deadBlend.Done()) {
+					ReleaseActive(a, "recovered (dead blend)");
+					return;
+				}
+			} else if (a.blendingOut) {
 				a.blend -= dt / kBlendOut;
 				if (a.blend <= 0.0f) {
 					ReleaseActive(a, "recovered");
@@ -706,8 +789,10 @@ namespace delirium
 				a.drawnAge = a.age;
 				a.haveDrawnRoot = true;
 			}
-			// COM as this pose copy left it (ours or Skyrim's ragdoll pose): AfterRootMove holds it there
-			a.comWorld = a.com->world;
+			// COM as this pose copy left it (ours): AfterRootMove holds it there (in torque mode, AfterRootMove computes it from fresh locals)
+			if (!a.IsTorqueMode()) {
+				a.comWorld = a.com->world;
+			}
 			a.haveCom = a.HasKnock() && !a.IsTorqueMode();
 			if (trace_ && a.haveCom && a.IsRagdolled() && a.traceN < 100) {
 				logger::info("    copy {:.3f} {}: COM {:.1f} {:.1f} {:.1f}, top {:.1f} {:.1f} {:.1f}", a.age, a_postPhysics ? "post" : "pre ", a.comWorld.translate.x,
@@ -764,6 +849,27 @@ namespace delirium
 		}
 		{
 			++a.poses;
+			if (a.IsTorqueMode()) {
+				// Skyrim's ragdoll is the body: Skyrim poses the bones from it. Never call RefreshBones(a) here:
+				// ShownPose is off, so writing live node->world on a worker thread (especially against SmoothRoot's
+				// lagged top node) corrupts live bone matrices mid-render (detaching hair/boots and stretching limbs).
+				Unshow(a);  // Skyrim poses the bones: her meshes read them again
+				return;
+			}
+			struct WritingGuard
+			{
+				std::atomic<bool>& flag;
+				bool               active{ true };
+				explicit WritingGuard(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_release); }
+				void Done()
+				{
+					if (active) {
+						flag.store(false, std::memory_order_release);
+						active = false;
+					}
+				}
+				~WritingGuard() { Done(); }
+			} writingGuard(a.shown.writing);
 			// Skyrim's animated pose in world space (the bone locals are fresh from the graph), then Delirium's bones over it
 			RefreshBones(a);
 			if (a_postPhysics && !a.IsRagdolled() && a.sky.driver && a_actor->IsInRagdollState()) {
@@ -784,9 +890,21 @@ namespace delirium
 				logger::info("{:08X}: on her feet with {} bodies in Skyrim's world: they follow Delirium's pose", a_actor->GetFormID(), a.sky.bodies.size());
 			}
 			if (a.IsTorqueMode()) {
-				// Skyrim's ragdoll is the body: Skyrim poses the bones from it. Not yet through F7's lead-in: Skyrim
-				// builds its ragdoll from the animation, not from our pose, and the lead-in first pulls it onto ours
-				Unshow(a);  // Skyrim poses the bones: her meshes read them again
+				// Takeover just calibrated into Ragdoll on this pose copy
+				writingGuard.Done();
+				Unshow(a);
+				return;
+			}
+			if (a.deadBlend.Active()) {
+				// velocity-continuous Dead Blend from our outgoing upright physics pose into Skyrim's fresh live animation
+				ApplyDeadBlend(a);
+				KeepPrevious(a_actor->Get3D(false), a.drawnWorld, a.drawnScratch, a.nodeStack);
+				writingGuard.Done();
+				if (show_) {
+					Show(a, a_actor->Get3D(false));
+				} else {
+					Unshow(a);
+				}
 				return;
 			}
 			std::array<V3, 21> pos;
@@ -846,7 +964,11 @@ namespace delirium
 			a.limbBlend = a.IsRagdolled() ? LeadShare(a) : 1.0f;
 			WriteBones(a);
 			a.limbBlend = 1.0f;
+			if (!a.HasKnock()) {
+				TrackDeadBlend(a);
+			}
 			KeepPrevious(a_actor->Get3D(false), a.drawnWorld, a.drawnScratch, a.nodeStack);
+			writingGuard.Done();
 			if (show_) {
 				Show(a, a_actor->Get3D(false));  // her meshes draw this finished pose (body/show.cpp)
 			} else {
@@ -910,6 +1032,7 @@ namespace delirium
 				// the posture to hold follows the live animation: a guard stays up, a talking NPC keeps gesturing
 				// (not once ragdolled: then the "animation" is Skyrim's ragdoll, which is us)
 				RecordPose(a, a_actor, pos, rot);
+				SetIncomingPose(a, pos, rot);
 				StandingLegs(a, pos, rot);
 				SetZeroPose(a, pos, rot);
 			}

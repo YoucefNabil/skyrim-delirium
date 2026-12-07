@@ -32,7 +32,8 @@ $copy = @(
 	@("$root\plugin\build\Release\SkyrimDeliriumCore.pdb", $data),
 	@("$Delirium\target\release\delirium_physics.dll", $data),
 	@("$root\plugin\data\skyrim_character.json", $data),
-	@("$root\plugin\data\skyrim_character_rig.txt", $data)
+	@("$root\plugin\data\skyrim_character_rig.txt", $data),
+	@("$root\plugin\data\skyrim_balance.helper", $data)
 )
 foreach ($c in $copy) {
 	if (-not (Test-Path $c[0])) { Write-Output "MISSING: $($c[0])"; exit 1 }

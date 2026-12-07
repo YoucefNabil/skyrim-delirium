@@ -53,6 +53,8 @@ namespace delirium
 				"The mod's own character (body, joints, muscles), relative to the game folder"),
 			S("Data", "sRig", rigPath_, "Data/SKSE/Plugins/SkyrimDelirium/skyrim_character_rig.txt", Advanced, kRestart, "Rig file",
 				"How the character maps onto the Skyrim skeleton, relative to the game folder"),
+			S("Data", "sHelper", helperPath_, "Data/SKSE/Plugins/SkyrimDelirium/skyrim_balance.helper", Advanced, kRestart, "Balance helper file",
+				"Optional trained balance helper network (.helper), relative to the game folder; ignored if missing"),
 
 			// [Test]
 			I("Test", "iPushKey", pushKey_, 0x41, kAny, Advanced, kNone, "Push key", "DirectX scan code of the test push on the NPC under the crosshair (0x41 = F7)"),
@@ -62,6 +64,8 @@ namespace delirium
 				"Hand back to Skyrim's animation once the NPC has caught their balance; a fallen body is held until Skyrim's get-up"),
 			B("Test", "bFollowAnimation", followAnimation_, true, Advanced, kNone, "Follow the animation",
 				"The body holds the NPC's live animation pose (guard up, gestures) instead of a fixed stance"),
+			B("Test", "bBalanceHelper", helperOn_, true, Advanced, P, "Trained balance helper",
+				"Uses the trained balance helper network (Data.sHelper) when present to steady stumbles, slopes and ice; toggle live to compare"),
 			B("Test", "bRecordPoses", recordPoses_, false, Advanced, kHidden, "Record poses", "Dev: the held pose each frame while standing, for fit-test"),
 			B("Test", "bTrace", trace_, false, Advanced, kHidden, "Trace logs and dumps", "Dev: verbose per-frame and raw-hook logs plus pose, trace CSV and ragdoll JSON files"),
 			B("Test", "bStandingLegs", standingLegs_, true, Advanced, kHidden, "Standing legs", "Dev: the legs hold the body's own stance, not the animation's"),
@@ -82,7 +86,7 @@ namespace delirium
 			// [Creatures]
 			B("Creatures", "bDraugr", draugr_, true, Reactions, P, "Draugr", "Draugr react as people do (their body is fitted to their own bones). Off: Skyrim's own reactions"),
 			B("Creatures", "bSkeletons", skeletons_, false, Reactions, P, "Skeletons (very experimental)", "Very experimental. Skeletons react as people do (fitted to their own bones). Off: Skyrim's own reactions"),
-			B("Creatures", "bFalmer", falmer_, false, Reactions, P, "Falmer (very experimental)", "Very experimental. Falmer stand hunched, which Delirium can't balance yet: only blows that put them down (throws, knockdowns, killing blows) are Delirium's, the rest stays Skyrim's. Off: Skyrim's own reactions"),
+			B("Creatures", "bFalmer", falmer_, false, Reactions, P, "Falmer (very experimental)", "Very experimental. Falmer react as people do, balancing in their hunched stance (fitted to their own bones with turned joint limits). Off: Skyrim's own reactions"),
 
 			// [Arrows]
 			B("Arrows", "bShotReaction", arrows_, true, Reactions, P, "Arrows", "An arrow that hits a living NPC: Delirium's shot reaction (stumble, clutch the wound, catch their balance or fall)"),

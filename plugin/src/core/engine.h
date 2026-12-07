@@ -3,6 +3,7 @@
 #define DELIRIUM_PHYSICS_STATIC
 #include "delirium_physics.h"
 #include "vec.h"
+#include "body/dead_blend.h"
 #include "body/skyrim_body.h"
 #include "reactions/deathstyle.h"
 #include "reactions/env.h"
@@ -45,6 +46,7 @@ namespace delirium
 		{
 			RE::NiTransform drawn;  // what her skins read
 			RE::NiTransform next;   // the finished pose, drawn from the next render frame on (PublishShown)
+			bool            belowCom{};  // true if this bone hangs below NPC COM (moves with COM in AfterRootMove)
 		};
 		// a bone of hers whose world a physics mod may write after Show (SMP cloth, hair, breasts), and the nearest
 		// bone above it in the copy, which it is drawn from (PhysicsIn)
@@ -61,6 +63,9 @@ namespace delirium
 		int                                            scanTick{};       // frames since last 3D skin scan
 		int                                            published{}, held{};  // frames, for the release log
 		bool                                           heldLast{};          // the last Present held her pose back
+		RE::NiTransform                                comWorld{}, topWorld{};  // COM and 3D root as b.next was captured under
+		bool                                           haveComWorld{}, haveTopWorld{};
+		std::atomic<bool>                              writing{ false };  // worker thread is mid-RefreshBones/WriteBones (PhysicsIn skips)
 	};
 
 	class Engine
@@ -188,6 +193,7 @@ namespace delirium
 			RE::NiAVObject*                    com{};  // NPC COM: carries both the pelvis and the spine branches
 			bool                               looseBones{};  // a creature turned on in [Creatures]: bones also matched without their tag (SameBone)
 			bool                               fitted{};      // her body was rebuilt on her own bones (body/fit.cpp), not the rig's person
+			bool                               hunched{};     // a falmer: keeps her crouched legs in SetZeroPose (StandingLegs skipped)
 			// each part's joint in its own frame and in its parent's, at her size (a person: the rig's times her scale)
 			std::array<V3, 21>                 anchor{}, inParent{};
 			std::array<float, 21>              partMass{};    // each part's mass at her size, kg
@@ -244,6 +250,7 @@ namespace delirium
 			bool                               death{};     // a corpse: dies in Delirium, then fades over to Skyrim's ragdoll
 			bool                               heldDeath{};  // dying on her feet: her killing blow's reaction plays as dying
 			bool                               airDeath{};   // died mid-air: falling death plays until she lands, then ground dying phases
+			std::uint32_t                      severed{};    // bit i = NM part i severed/decapitated (DF / NGD / vanilla)
 			[[nodiscard]] bool                 IsPinned() const { return phase == Phase::PinnedDeath; }
 			// down in Skyrim's ragdoll (knocked or unpinned dying); false while standing, airborne or pinned dying
 			[[nodiscard]] bool                 IsDown() const { return phase == Phase::Knocking || phase == Phase::LeadIn || phase == Phase::Ragdoll; }
@@ -349,6 +356,10 @@ namespace delirium
 			float                              maxSpeed{};    // fastest body steering since the last log line (m/s)
 			float                              blend{ 1.0f };  // 1 = Delirium's pose, 0 = Skyrim's animation
 			bool                               blendingOut{};
+			DeadBlend                          deadBlend;  // velocity-continuous Dead Blending for standing recovery
+			bool                               preRecovering{};  // activePose upper-body physical recovery into Skyrim stance
+			float                              preRecover{};     // seconds spent in activePose pre-recovery
+			V3                                 pelvisFwdLocal{ 0.0f, 1.0f, 0.0f };  // standing forward in Delirium's pelvis frame (yaw sync)
 			// Ragdolled, Delirium writes the skeleton until Skyrim's get-up (no blend over to Skyrim's own ragdoll pose:
 			// that pose sits 0.1-0.2 m off ours and showed as a snap at landing)
 			int                                copies{};  // Skyrim's pose copies since the last animation update
@@ -506,6 +517,8 @@ namespace delirium
 		void StartShot(Active& a, RE::Actor* a_actor, RE::Actor* a_killer);  // the killing blow as a wounded shot (no reaction of its own); under lock_
 		void Unpin(Active& a, const char* a_why);  // dead on her feet no more: Delirium follows Skyrim's ragdoll again; under lock_
 		void StepPinned(Active& a, bool a_down, float a_dt);  // every update while pinned: down (or stuck standing): unpinned, dies as she lies; under lock_
+		std::uint32_t ScanSevered(const Active& a, RE::Actor* a_actor) const;  // bitmask of severed/decapitated NM parts (0..20)
+		void HandleDismemberment(Active& a, RE::Actor* a_actor);  // unpin/go limp on fatal sever, relax severed arms; under actor mtx
 		// reactions/deathstyle.cpp, under lock_: how she dies on her feet (reactions/deathstyle.h)
 		void        PickDeathStyle(Active& a, int a_part, bool a_fromBehind = false);  // at the killing blow, once: from the death rows, by where it landed
 		std::optional<Rule> StyleRow(const Active& a, std::string& a_key) const;  // stand.lethal.<style>, if there is one: the blow's row
@@ -543,11 +556,13 @@ namespace delirium
 		// upright entry: each part's speed from her animation (now against last frame), so she goes in moving as she moved
 		void PartSpeeds(const Active& a, const std::array<V3, 21>& pos, const std::array<Q, 21>& rot, std::array<V3, 21>& v, std::array<V3, 21>& w) const;
 		void  SetZeroPose(Active& a, const std::array<V3, 21>& pos, const std::array<Q, 21>& rot);
+		void  SetIncomingPose(Active& a, const std::array<V3, 21>& pos, const std::array<Q, 21>& rot);
 		void WriteBones(Active& a_act);
 		// body/show.cpp: her meshes read the finished pose (Active::shown), not the bones while they are written
 		void Show(Active& a, RE::NiAVObject* a_root);
+		void ShiftShown(Active& a, const RE::NiTransform& a_topWorld, bool a_useCom);
 		void Unshow(Active& a);
-		bool SmoothRoot(Active& a, RE::Actor* a_actor);  // ragdolled: the top node turns no faster than cloth physics allows (true: moved)
+		bool SmoothRoot(Active& a, RE::Actor* a_actor, bool a_writeWorld = true, RE::NiTransform* a_outTop = nullptr);  // ragdolled: the top node turns no faster than cloth physics allows (true: moved)
 		std::shared_ptr<WorldPatch> AcquireWorldPatch(RE::TESObjectCELL* a_cell, const RE::NiPoint3& a_center, const RE::NiPoint3* a_fixedOrigin, bool a_quiet);
 		void ClearWorldCache();
 		void AddWorld(Active& a, RE::Actor* a_actor, const RE::NiPoint3& a_center, bool a_quiet);  // Skyrim's collision around a_center
@@ -561,7 +576,10 @@ namespace delirium
 
 		bool DeliriumBone(const Active& a, const BodyLink& l, V3& a_pos, Q& a_rot) const;  // havok world
 		void BodyTarget(const Active& a, const BodyLink& l, V3& a_pos, Q& a_rot) const;
-		void FollowActor(Active& a, RE::Actor* a_actor);
+		void FollowActor(Active& a, RE::Actor* a_actor, float a_dt);
+		void TrackDeadBlend(Active& a);
+		void StartDeadBlend(Active& a, float a_duration, float a_halfLife);
+		void ApplyDeadBlend(Active& a);
 		void HoldCombat(Active& a, RE::Actor* a_actor, float a_dt);  // body/hold.cpp: every upright frame
 		void FreeCombat(Active& a);                                  // going down, or let go
 
@@ -580,11 +598,13 @@ namespace delirium
 		std::array<RigPart, 21>               rig_;
 		float                                 rigYaw_{};
 		NmBuild*                              build_{};
+		NmHelper*                             helper_{};
 		bool                                  ready_{};
 
 		// settings
-		std::string   fredPath_, buildPath_, rigPath_;
+		std::string   fredPath_, buildPath_, rigPath_, helperPath_;
 		bool          usingGta_{ false };
+		bool          helperOn_{ true };  // [Test] bBalanceHelper: trained balance helper network (when loaded)
 		std::uint32_t pushKey_{ 0x41 }, releaseKey_{ 0x3C };  // F7, F2
 		float         push_{ 80.0f };
 		bool          autoRelease_{ true };

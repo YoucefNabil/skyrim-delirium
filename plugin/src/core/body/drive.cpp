@@ -234,6 +234,9 @@ namespace delirium
 		const float     h = std::clamp(a_dt, 0.0f, 0.05f) * gain_;
 		std::vector<V3> dw(n), dv(n);
 		for (int p = 1; p < 21; ++p) {
+			if (a.severed & (1u << p)) {
+				continue;
+			}
 			const int c = a.sky.partBody[p], pb = a.sky.partBody[kParent[p]];
 			const float* ac = a.acc.data() + p * 3;
 			if (c < 0 || pb < 0 || c == pb || !std::isfinite(ac[0] + ac[1] + ac[2])) {
@@ -286,6 +289,9 @@ namespace delirium
 			}
 		}
 		for (int p = 0; p < 21; ++p) {
+			if (a.severed & (1u << p)) {
+				continue;
+			}
 			const int    k = a.sky.partBody[p];
 			const float* e = a.ext.data() + p * 3;
 			if (k >= 0 && std::isfinite(e[0] + e[1] + e[2])) {
@@ -299,6 +305,9 @@ namespace delirium
 			}
 		}
 		for (int p = 0; p < 21; ++p) {
+			if (a.severed & (1u << p)) {
+				continue;
+			}
 			const int    k = a.sky.partBody[p];
 			const float* d = a.drv.data() + p * 6;
 			if (k >= 0 && std::isfinite(d[0] + d[1] + d[2])) {
@@ -435,6 +444,12 @@ namespace delirium
 			if (!a.sky.linked || !a_driver->ragdoll) {
 				return;
 			}
+			if (a.deadBlend.Active()) {
+				for (auto& b : a.sky.bodies) {
+					b.hasTarget = false;
+				}
+				return;
+			}
 			if (!a_after && a.IsTorqueMode()) {
 				if (a.following) {
 					ApplyTorques(a, a_dt);
@@ -489,9 +504,9 @@ namespace delirium
 		}
 	}
 
-	void Engine::FollowActor(Active& a, RE::Actor* a_actor)
+	void Engine::FollowActor(Active& a, RE::Actor* a_actor, float a_dt)
 	{
-		// upright: the actor (capsule, crosshair, AI) moves under the pelvis; the bones are placed relative to it anyway
+		// upright: the actor (capsule, crosshair, AI, heading) moves under the pelvis; the bones are placed relative to it anyway
 		float p[3]{}, q[4]{};
 		dl.nm_agent_get_part_transform(a.agent, 0, p, q);
 		RE::NiPoint3 want = a.origin + RE::NiPoint3(p[0], p[1], 0) / kUnit;
@@ -499,17 +514,44 @@ namespace delirium
 		want.z = cur.z;
 		// every frame, however small: a threshold moves her every other frame in 7-unit snaps, and bone physics
 		// (CBPC, SMP) that works relative to the actor sees that as a shake
-		if ((want - cur).Length() < 0.01f) {
+		const bool movePos = (want - cur).Length() >= 0.01f;
+		// align Skyrim's heading smoothly with Delirium's pelvis yaw so recovery doesn't twist back to the old facing
+		float      wantHeading = a_actor->GetAngleZ();
+		bool       moveYaw = false;
+		const V3   fwd = Rot(Q{ q[0], q[1], q[2], q[3] }, a.pelvisFwdLocal);
+		if (fwd.x * fwd.x + fwd.y * fwd.y > 0.25f) {
+			constexpr float kPi = 3.14159265f;
+			constexpr float kTwoPi = 6.2831853f;
+			const float     target = std::atan2(fwd.x, fwd.y);
+			float           diff = target - wantHeading;
+			while (diff > kPi) {
+				diff -= kTwoPi;
+			}
+			while (diff < -kPi) {
+				diff += kTwoPi;
+			}
+			if (std::abs(diff) > 0.005f) {
+				const float maxStep = 6.0f * std::clamp(a_dt, 0.0f, 0.05f);  // under FSMP's 10 rad/s limit
+				wantHeading += std::clamp(diff, -maxStep, maxStep);
+				moveYaw = true;
+			}
+		}
+		if (!movePos && !moveYaw) {
 			return;
 		}
-		g_tasks->AddTask([h = a.actor, want]() {
+		g_tasks->AddTask([h = a.actor, want, movePos, wantHeading, moveYaw]() {
 			if (auto act = h.get(); act && !act->IsInRagdollState()) {
-				act->SetPosition(want, true);
+				if (movePos) {
+					act->SetPosition(want, true);
+				}
+				if (moveYaw) {
+					act->SetHeading(wantHeading);
+				}
 			}
 		});
 	}
 
-	bool Engine::SmoothRoot(Active& a, RE::Actor* a_actor)
+	bool Engine::SmoothRoot(Active& a, RE::Actor* a_actor, bool a_writeWorld, RE::NiTransform* a_outTop)
 	{
 		// Going ragdoll, Skyrim puts the skeleton's top node onto the tumbling body: it turns 30 deg a frame and jumps
 		// from her feet to her hips (60+ units) in one frame. Our bones hide it (they are posed in world space), but the
@@ -521,29 +563,41 @@ namespace delirium
 		if (!top || !a.haveDrawnRoot) {
 			return false;
 		}
-		RE::NiUpdateData ud{};
-		top->UpdateWorldData(&ud);  // Skyrim may just have set its local
+		// Compute Skyrim's fresh top world transform read-only from top->local (never flash live top->world to the unlagged pose).
+		const RE::NiTransform skyTop = top->parent ? (top->parent->world * top->local) : top->local;
 		const float dt = std::max(a.age - a.drawnAge, 0.0f);
-		const Q     sky = FromMat(top->world.rotate);
+		const Q     sky = FromMat(skyTop.rotate);
 		const float gap = Angle(sky, a.drawnRootQ);
 		const float step = kRootRate * dt;
-		const RE::NiPoint3 skyT = top->world.translate;
+		const RE::NiPoint3 skyT = skyTop.translate;
 		const float        dist = (skyT - a.drawnRootT).Length();
 		const float        reach = kRootSpeed * dt;
 		if (gap < 1e-4f && dist < 0.01f) {
+			if (a_outTop) {
+				*a_outTop = skyTop;
+			}
+			if (a_writeWorld) {
+				top->world = skyTop;
+			}
 			return false;  // still where we left it: nothing new from Skyrim (the lag stays what it was)
 		}
-		auto remember = [&]() {
-			a.drawnRootQ = FromMat(top->world.rotate);
-			a.drawnRootT = top->world.translate;
+		auto remember = [&](const RE::NiTransform& a_w) {
+			a.drawnRootQ = FromMat(a_w.rotate);
+			a.drawnRootT = a_w.translate;
 			a.drawnAge = a.age;
 		};
 		if (gap <= step && dist <= reach) {
 			a.rootLag = 0.0f;
-			remember();
+			if (a_outTop) {
+				*a_outTop = skyTop;
+			}
+			if (a_writeWorld) {
+				top->world = skyTop;
+			}
+			remember(skyTop);
 			return false;
 		}
-		const RE::NiMatrix3 want = gap <= step ? top->world.rotate : ToMat(Slerp(a.drawnRootQ, sky, step / gap));
+		const RE::NiMatrix3 want = gap <= step ? skyTop.rotate : ToMat(Slerp(a.drawnRootQ, sky, step / gap));
 		const RE::NiPoint3  wantT = dist <= reach ? skyT : a.drawnRootT + (skyT - a.drawnRootT) * (reach / dist);
 		if (top->parent) {
 			const auto& pw = top->parent->world;
@@ -555,8 +609,14 @@ namespace delirium
 		}
 		a.rootLag = std::max(gap - step, 0.0f) + std::max(dist - reach, 0.0f) * 0.01f;  // ~1 deg per 1.75 units
 		a.maxRootLag = std::max(a.maxRootLag, a.rootLag);
-		top->UpdateWorldData(&ud);  // the top node only: the caller refreshes what hangs below it
-		remember();
+		const RE::NiTransform smoothTop = top->parent ? (top->parent->world * top->local) : top->local;
+		if (a_outTop) {
+			*a_outTop = smoothTop;
+		}
+		if (a_writeWorld) {
+			top->world = smoothTop;  // the top node only: the caller refreshes what hangs below it
+		}
+		remember(smoothTop);
 		return true;
 	}
 
@@ -593,7 +653,7 @@ namespace delirium
 
 		std::array<bool, 21> done{};
 		for (std::size_t i = 0; i < 21; ++i) {
-			if (!rig_[i].write) {
+			if (!rig_[i].write || (a.severed & (1u << i))) {
 				continue;
 			}
 			auto* node = a.ref[i];
@@ -633,6 +693,113 @@ namespace delirium
 			done[i] = true;
 		}
 		// everything hanging off the driven bones (twist bones, weapons, ...) follows
+		UpdateTransforms(top);
+	}
+
+	void Engine::TrackDeadBlend(Active& a)
+	{
+		if (!a.com) {
+			return;
+		}
+		auto&              db = a.deadBlend;
+		const RE::NiPoint3 comPos = a.com->world.translate;
+		const Q            comRot = FromMat(a.com->world.rotate);
+		std::array<Q, 21>  loc{};
+		for (std::size_t i = 0; i < 21; ++i) {
+			if (a.ref[i]) {
+				loc[i] = FromMat(a.ref[i]->local.rotate);
+			}
+		}
+		const float dt = a.age - db.prevAge;
+		if (db.havePrev && dt > 1e-3f && dt < 0.15f) {
+			constexpr float kEma = 0.5f;
+			const auto      rawPosV = (comPos - db.prevComPos) / dt;
+			db.trackComVel = db.trackComVel * (1.0f - kEma) + rawPosV * kEma;
+			const V3 rawComW = DeadBlend::AngVelFromDelta(db.prevComRot, comRot, dt);
+			db.trackComAngVel = Add(Scl(db.trackComAngVel, 1.0f - kEma), Scl(rawComW, kEma));
+			for (std::size_t i = 0; i < 21; ++i) {
+				if (a.ref[i]) {
+					const V3 rawW = DeadBlend::AngVelFromDelta(db.prevLocal[i], loc[i], dt);
+					db.trackLocalAngVel[i] = Add(Scl(db.trackLocalAngVel[i], 1.0f - kEma), Scl(rawW, kEma));
+				}
+			}
+		}
+		db.prevComPos = comPos;
+		db.prevComRot = comRot;
+		db.prevLocal = loc;
+		db.prevAge = a.age;
+		db.havePrev = true;
+	}
+
+	void Engine::StartDeadBlend(Active& a, float a_duration, float a_halfLife)
+	{
+		auto& db = a.deadBlend;
+		if (!db.havePrev) {
+			TrackDeadBlend(a);
+		}
+		const float maxPosVel = 2.0f / kUnit;
+		const float maxAngVel = 6.0f;
+		db.active = true;
+		db.elapsed = 0.0f;
+		db.duration = std::clamp(a_duration, 0.2f, 0.75f);
+		db.halfLife = a_halfLife;
+		db.comPos0 = db.prevComPos;
+		db.comVel0 = DeadBlend::ClampPoint(db.trackComVel, maxPosVel);
+		db.comRot0 = db.prevComRot;
+		db.comAngVel0 = DeadBlend::ClampVec(db.trackComAngVel, maxAngVel);
+		for (std::size_t i = 0; i < 21; ++i) {
+			db.localRot0[i] = db.prevLocal[i];
+			db.localAngVel0[i] = DeadBlend::ClampVec(db.trackLocalAngVel[i], maxAngVel);
+		}
+	}
+
+	void Engine::ApplyDeadBlend(Active& a)
+	{
+		auto& db = a.deadBlend;
+		if (!db.Active() || !a.com || !a.com->parent) {
+			return;
+		}
+		auto*       top = a.com->parent;
+		const float decay = db.DecayTime();
+
+		// 1. COM in world space (absorbs any NPC Root yaw/position jump on frame 1 of get-up or standing handoff)
+		const float wCom = DeadBlend::WeightDown(db.elapsed / (db.duration * DeadBlend::PartDurScale(0)));
+		if (wCom > 1e-4f) {
+			const RE::NiPoint3 extPos = db.comPos0 + db.comVel0 * decay;
+			const Q            extRot = Mul(DeadBlend::QuatExp(Scl(db.comAngVel0, decay)), db.comRot0);
+			const RE::NiPoint3 skyPos = a.com->world.translate;
+			const Q            skyRot = FromMat(a.com->world.rotate);
+			const RE::NiPoint3 wantPos = skyPos + (extPos - skyPos) * wCom;
+			const Q            wantRot = Slerp(skyRot, extRot, wCom);
+			if (std::isfinite(wantPos.x + wantPos.y + wantPos.z + wantRot.x + wantRot.y + wantRot.z + wantRot.w) && top->world.scale > 1e-4f) {
+				const auto inv = top->world.rotate.Transpose();
+				a.com->local.rotate = inv * ToMat(wantRot);
+				a.com->local.translate = (inv * (wantPos - top->world.translate)) / top->world.scale;
+			}
+		}
+
+		// 2. Every rig bone in parent-local space with hierarchical follow-through (legs/torso settle before arms/head)
+		for (std::size_t i = 0; i < 21; ++i) {
+			if (!rig_[i].write || (a.severed & (1u << i))) {
+				continue;
+			}
+			auto* node = a.ref[i];
+			if (!node || !node->parent) {
+				continue;
+			}
+			const float u = (db.elapsed - DeadBlend::PartDelay(i)) / (db.duration * DeadBlend::PartDurScale(i));
+			const float w = DeadBlend::WeightDown(u);
+			if (w <= 1e-4f) {
+				continue;
+			}
+			const Q extQ = Mul(DeadBlend::QuatExp(Scl(db.localAngVel0[i], decay)), db.localRot0[i]);
+			const Q skyQ = FromMat(node->local.rotate);
+			const Q blended = Slerp(skyQ, extQ, w);
+			if (std::isfinite(blended.x + blended.y + blended.z + blended.w)) {
+				node->local.rotate = ToMat(blended);
+			}
+		}
+
 		UpdateTransforms(top);
 	}
 }

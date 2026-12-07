@@ -459,9 +459,9 @@ namespace delirium
 
 	bool Engine::OnBump(RE::Actor* a_target, RE::Actor* a_bumper)
 	{
-		// on her feet only (Skyrim doesn't bump a ragdoll; a falmer's balance can't take a step): else Skyrim's stumble
+		// on her feet only (Skyrim doesn't bump a ragdoll): else Skyrim's stumble
 		if (!ready_ || !bumps_ || !Eligible(a_target, "bump", true) || a_target->IsInRagdollState() ||
-			a_target->AsActorState()->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal || Hunched(a_target)) {
+			a_target->AsActorState()->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal) {
 			return false;
 		}
 		// Skyrim bumps every frame the two touch: one push per run-in, the frames after it only keep its stumble off

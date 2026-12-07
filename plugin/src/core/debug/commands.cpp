@@ -394,6 +394,9 @@ namespace delirium
 		dl.nm_agent_get_part_transform(a_act.agent, kChest, chest, q);
 		const float imp[3]{ push_ * d.x / len, push_ * d.y / len, 0.0f };
 		dl.nm_agent_apply_push(a_act.agent, chest, imp);
+		if (dl.nm_agent_helper_hit) {
+			dl.nm_agent_helper_hit(a_act.agent, 1);
+		}
 		a_act.calm = 0;
 		a_act.sincePush = 0;  // not age: SmoothRoot and the logs time themselves by age
 		a_act.blend = 1.0f;  // a new push mid fade-out takes the body back fully

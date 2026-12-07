@@ -59,19 +59,6 @@ namespace delirium
 				}
 				logger::info("{:08X}: {} brings her in ({:.0f} % chance)", a_target->GetFormID(), a_blow.what, a_blow.startChance * 100.0f);
 			}
-			// a falmer can't keep her feet in Delirium (its balance is a person's): only a blow that puts her down brings
-			// her in (thrown, a knockdown, a killing blow); the rest is Skyrim's own stagger
-			if (Hunched(a_target)) {
-				const bool  held = DeadOnFeet(a_target);
-				std::string key;
-				const Rule  rule = PickRule("stand", a_blow, held, key);
-				const bool  thrown = rule.Has("throw") && rule.Value("throw", 6.0f) > 0.0f && (a_blow.type != kBlowShout || a_blow.knocks);
-				const bool  down = held || a_blow.knocks || a_blow.type == kBlowKnock || thrown || a_blow.fly.x != 0.0f || a_blow.fly.y != 0.0f || a_blow.fly.z != 0.0f;
-				if (!down) {
-					logger::info("{:08X}: {} doesn't put her down ([{}]): a falmer, Skyrim's own hit", a_target->GetFormID(), a_blow.what, key);
-					return;
-				}
-			}
 			act = Activate(a_target, al, false, false, a_blow.type != kBlowBump);
 			if (!act) {
 				return;
@@ -182,6 +169,9 @@ namespace delirium
 			a.collapseAt = -1.0f;  // the row says she doesn't go down by herself: her time runs out on her feet
 		}
 		const bool asShot = rule.base == "shot" || (rule.base == "flinch" && fromBehind);
+		if (dl.nm_agent_helper_hit) {
+			dl.nm_agent_helper_hit(a.agent, (b.shot || asShot) ? 2 : 1);
+		}
 		if (asShot) {
 			auto*       av = a_actor->AsActorValueOwner();
 			const float full = av->GetPermanentActorValue(RE::ActorValue::kHealth);
@@ -532,17 +522,26 @@ namespace delirium
 				StartBurn(a, away);
 				now = "burning";
 			}
+			if (dl.nm_agent_helper_hit) {
+				dl.nm_agent_helper_hit(a.agent, 3);
+			}
 			a.burnUntil = std::max(a.burnUntil, until);
 		} else if (a_kind == kShock) {
 			if (a.shockUntil < 0.0f) {
 				StartShock(a);
 				now = "shocked";
 			}
+			if (dl.nm_agent_helper_hit) {
+				dl.nm_agent_helper_hit(a.agent, 4);
+			}
 			a.shockUntil = std::max(a.shockUntil, until);
 		} else if (a_kind == kFrost) {
 			if (a.chillUntil < 0.0f) {
 				StartChill(a);
 				now = "freezing";
+			}
+			if (dl.nm_agent_helper_hit) {
+				dl.nm_agent_helper_hit(a.agent, 5);
 			}
 			a.chillUntil = std::max(a.chillUntil, until);
 		} else {
@@ -563,6 +562,14 @@ namespace delirium
 		a.sincePush = 0;
 		a.blend = 1.0f;
 		a.blendingOut = false;
+		a.deadBlend.Stop();
+		if (a.preRecovering) {
+			a.preRecovering = false;
+			a.preRecover = 0.0f;
+			if (dl.nm_agent_set_active_pose) {
+				dl.nm_agent_set_active_pose(a.agent, nullptr, 0.0f, 0.0f);
+			}
+		}
 	}
 
 	float Engine::AddPush(Active& a, const float* a_at, const V3& a_dir, float a_push, float a_pelvis)

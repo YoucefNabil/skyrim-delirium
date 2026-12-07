@@ -1,11 +1,13 @@
 Data.sGTAFile = 'D:\old\Fred.art'
 Data.sCharacter = 'Data/SKSE/Plugins/SkyrimDelirium/skyrim_character.json'
 Data.sRig = 'Data/SKSE/Plugins/SkyrimDelirium/skyrim_character_rig.txt'
+Data.sHelper = 'Data/SKSE/Plugins/SkyrimDelirium/skyrim_balance.helper'
 Test.iPushKey = 4294967295
 Test.iReleaseKey = 2147483647
 Test.fPush = 80
 Test.bAutoRelease = true
 Test.bFollowAnimation = true
+Test.bBalanceHelper = true
 Test.bRecordPoses = false
 Test.bTrace = false
 Test.bStandingLegs = true

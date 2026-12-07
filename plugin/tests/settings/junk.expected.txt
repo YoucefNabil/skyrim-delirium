@@ -1,11 +1,13 @@
 Data.sGTAFile = 'nan'
 Data.sCharacter = 'inf'
 Data.sRig = '-inf'
+Data.sHelper = 'Data/SKSE/Plugins/SkyrimDelirium/skyrim_balance.helper'
 Test.iPushKey = 65
 Test.iReleaseKey = 60
 Test.fPush = inf
 Test.bAutoRelease = true
 Test.bFollowAnimation = false
+Test.bBalanceHelper = true
 Test.bRecordPoses = false
 Test.bTrace = false
 Test.bStandingLegs = true
