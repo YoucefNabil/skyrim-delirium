@@ -647,12 +647,10 @@ namespace delirium
 
 		// Exact upright worldFromModel that Actor::UpdateActor3DPosition (0x14069EB80) writes once GetUpStartHandler
 		// zeroes bhkCharacterController::pitch/roll (knockState == 6): pos = actor->GetPosition(), rot = RotZ(yaw).
-		Qs UprightActorWFM(RE::Actor* a_actor)
+		Qs UprightActorWFM(const RE::NiPoint3& a_pos, float a_yaw)
 		{
-			const auto    pos = a_actor->GetPosition();
-			const float   yaw = a_actor->GetAngleZ();
-			const float   c = std::cos(yaw);
-			const float   s = std::sin(yaw);
+			const float   c = std::cos(a_yaw);
+			const float   s = std::sin(a_yaw);
 			RE::NiMatrix3 m{};
 			m.entry[0][0] = c;
 			m.entry[0][1] = s;
@@ -663,7 +661,19 @@ namespace delirium
 			m.entry[2][0] = 0.0f;
 			m.entry[2][1] = 0.0f;
 			m.entry[2][2] = 1.0f;
-			return { { pos.x, pos.y, pos.z }, FromMat(m), { 1.0f, 1.0f, 1.0f } };
+			return { { a_pos.x, a_pos.y, a_pos.z }, FromMat(m), { 1.0f, 1.0f, 1.0f } };
+		}
+
+		float WrapHeading(float a_yaw)
+		{
+			constexpr float kTwoPi = 6.28318530718f;
+			while (a_yaw < 0.0f) {
+				a_yaw += kTwoPi;
+			}
+			while (a_yaw >= kTwoPi) {
+				a_yaw -= kTwoPi;
+			}
+			return a_yaw;
 		}
 
 		bool ContainsCI(const char* a_hay, const char* a_needle)
@@ -914,15 +924,46 @@ namespace delirium
 			RE::KNOCK_STATE_ENUM ks{};
 			auto*                actor = KnockedActor(a_ctx, ks, true);
 			Qs                   curWFM = LoadQs(*curWfmPtr);
-			const Qs             uprightWFM = actor ? UprightActorWFM(actor) : curWFM;
-			// On Frame 0, hkbGetUpModifier::modify's initNextModify block overwrites kWorldFromModel with a one-frame
-			// world-space alignment (shifted ~25 u and tilted differently) that Skyrim discards on Frame 1 because
-			// GetUpStartHandler already zeroed controller pitch/roll and UpdateActor3DPosition renders at uprightWFM.
-			// Replace Frame 0's kWorldFromModel with uprightWFM so bone 0 matches UpdateActor3DPosition on Frame 0 too.
+			// On Frame 0, hkbGetUpModifier::modify (0x140AF5CC0) runs hkaPoseMatchingUtility::computeReferenceFrame to
+			// compute the worldFromModel aligning the get-up clip to the ragdoll's actual lying pose. That transform carries
+			// both the true lying heading (yaw) and a residual pitch/roll tilt + XY shift that UpdateActor3DPosition discards
+			// once GetUpStartHandler zeroes controller pitch/roll. Keep Havok's pose-matched yaw (and sync actor->data.angle.z
+			// so UpdateActor3DPosition renders and finishes the get-up facing where she actually lies instead of spinning back
+			// to her pre-fall heading), while making WFM upright at actor->GetPosition() so Frame 0 matches Frame 1.
 			const bool isFrame0 = !b.syncedFrame0;
 			if (isFrame0 && actor && wfmHdr.numData > 0 && wfmHdr.elementSizeBytes == sizeof(RE::hkQsTransform)) {
-				curWFM = uprightWFM;
-				StoreQs(*curWfmPtr, uprightWFM);
+				const float oldYaw = WrapHeading(actor->GetAngleZ());
+				float       alignedYaw = oldYaw;
+				const V3    fwd = Rot(curWFM.q, { 0.0f, 1.0f, 0.0f });
+				const float horizSq = fwd.x * fwd.x + fwd.y * fwd.y;
+				if (horizSq > 0.04f) {
+					alignedYaw = WrapHeading(std::atan2(fwd.x, fwd.y));
+				}
+				const auto  pos = actor->GetPosition();
+				const V3    up = Rot(curWFM.q, { 0.0f, 0.0f, 1.0f });
+				const float rawTiltDeg = std::acos(std::clamp(up.z, -1.0f, 1.0f)) * 57.29578f;
+				const float rawShift = std::sqrt((curWFM.t.x - pos.x) * (curWFM.t.x - pos.x) + (curWFM.t.y - pos.y) * (curWFM.t.y - pos.y));
+				float       dYaw = alignedYaw - oldYaw;
+				constexpr float kPi = 3.14159265f;
+				constexpr float kTwoPi = 6.28318530718f;
+				if (dYaw > kPi) {
+					dYaw -= kTwoPi;
+				} else if (dYaw < -kPi) {
+					dYaw += kTwoPi;
+				}
+				actor->data.angle.z = alignedYaw;
+				if (g_tasks) {
+					g_tasks->AddTask([h = actor->GetHandle(), alignedYaw]() {
+						if (auto act = h.get()) {
+							act->data.angle.z = alignedYaw;
+							act->AddChange(RE::TESObjectREFR::ChangeFlags::kMoved);
+						}
+					});
+				}
+				curWFM = UprightActorWFM(pos, alignedYaw);
+				StoreQs(*curWfmPtr, curWFM);
+				logger::info("{:08X}: get-up frame 0 align (knock {}): yaw {:.0f} -> {:.0f} deg ({:+.0f} deg), rawTilt {:.0f} deg, rawShift {:.1f} u",
+					actor->GetFormID(), static_cast<int>(ks), oldYaw * 57.29578f, alignedYaw * 57.29578f, dYaw * 57.29578f, rawTiltDeg, rawShift);
 			}
 			const V3    dw = Sub(curWFM.t, b.prevWFM.t);
 			const float wfmDist = std::sqrt(dw.x * dw.x + dw.y * dw.y + dw.z * dw.z);  // Skyrim game units (~70 per m)
