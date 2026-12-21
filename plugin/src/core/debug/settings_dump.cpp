@@ -78,6 +78,8 @@ namespace delirium
 		f("Spells.fStartChanceHurt", spellChance_[1]);
 		f("Spells.fChannelChance", channelChance_[0]);
 		f("Spells.fChannelChanceHurt", channelChance_[1]);
+		b("Spells.bResist", resists_);
+		f("Spells.fResistFloor", resistFloor_);
 		b("Stagger.bReplace", staggers_);
 		f("Stagger.fPush", staggerPush_);
 		f("Stagger.fMinShare", staggerMin_);

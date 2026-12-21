@@ -108,6 +108,10 @@ namespace delirium
 			F("Spells", "fChannelChance", channelChance_[0], 1.0, Range(0.0, 1.0), Difficulty, P, "Channel: chance at full health",
 				"Chance per second of a channelled spell, at full health. Once in, every tick keeps the NPC in"),
 			F("Spells", "fChannelChanceHurt", channelChance_[1], 1.0, Range(0.0, 1.0), Difficulty, P, "Channel: chance near death", "The same near death"),
+			B("Spells", "bResist", resists_, true, Reactions, P, "Her resistances scale",
+				"Her resistance to a spell's element (fire, frost, shock, and magic) scales how hard it pushes her and its chance to start a reaction, the way Skyrim scales its damage: an immune NPC barely reacts"),
+			F("Spells", "fResistFloor", resistFloor_, 0.25, Range(0.0, 1.0), Strength, P | D, "Immune still takes",
+				"The share of the push even a fully resistant (immune) NPC takes: the missile itself still lands on her"),
 
 			// [Stagger]
 			B("Stagger", "bReplace", staggers_, true, Reactions, P, "Staggers",

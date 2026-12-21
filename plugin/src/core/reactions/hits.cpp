@@ -88,11 +88,12 @@ namespace delirium
 					std::erase_if(channelTick_, [&](const auto& p) { return now - p.second > std::chrono::seconds(5); });
 				}
 				channelTick_[a_target->GetFormID()] = now;
-				const float perSecond = StartChance(a_target, channelChance_);
+				const float resist = ResistFactor(a_target, a_kind);
+				const float perSecond = StartChance(a_target, channelChance_) * resist;
 				if (Rand(0.0f, 1.0f) >= 1.0f - std::pow(1.0f - perSecond, dt)) {
 					return;  // Skyrim's own burn / shock / frost plays
 				}
-				logger::info("{:08X}: {} channel brings her in ({:.0f} % a second)", a_target->GetFormID(), what, perSecond * 100.0f);
+				logger::info("{:08X}: {} channel brings her in ({:.0f} % a second, resist x{:.2f})", a_target->GetFormID(), what, perSecond * 100.0f, resist);
 			}
 			channelTick_.erase(a_target->GetFormID());
 			std::unique_lock<std::recursive_mutex> al;
@@ -116,14 +117,16 @@ namespace delirium
 		b.type = a_kind == kArrow ? kBlowArrow : kBlowSpell;
 		LastHit     last;
 		const bool  hit = a_target && RecentHit(a_target->GetFormID(), 0.5f, last);
-		const float scale = hit ? DamageScale(a_target, last.damage) : 1.0f;
+		// her resistance to what hit her (an arrow: none) scales the push, and below its chance to start one
+		const float resist = ResistFactor(a_target, a_kind);
+		const float scale = (hit ? DamageScale(a_target, last.damage) : 1.0f) * resist;
 		b.oomph = std::clamp((scale - oomphFrom_) / (oomphTo_ - oomphFrom_), 0.0f, 1.0f);
 		b.push = arrowPush_ * scale * (1.0f + oomphPush_ * b.oomph) * Rand(1.0f, 1.17f);
 		if (hit) {
 			b.by = last.from.get();
 			b.sneak = (last.flags & static_cast<std::uint32_t>(RE::HitData::Flag::kSneakAttack)) != 0;
 		}
-		b.note = fmt::format("{:.0f} damage x{:.2f}, oomph {:.2f}", hit ? last.damage : 0.0f, scale, b.oomph);
+		b.note = fmt::format("{:.0f} damage x{:.2f}, resist x{:.2f}, oomph {:.2f}", hit ? last.damage : 0.0f, scale, resist, b.oomph);
 		if (hit && last.shout && a_kind != kArrow) {
 			// a fire / frost / shock shout (a breath, any mod's): a shout's rows by its words (stand.shout.word1-3), pushed
 			// like a stagger of that many words, not like a bolt of its damage; its element on top
@@ -138,7 +141,7 @@ namespace delirium
 			b.note = fmt::format("{} word{}, {}, {:.0f} damage", b.word, b.word == 1 ? "" : "s", what, last.damage);
 		}
 		if (a_kind != kArrow && !a_sure) {
-			b.startChance = StartChance(a_target, spellChance_);  // arrows always; a spell by chance unless she is in already
+			b.startChance = StartChance(a_target, spellChance_) * resist;  // arrows always; a spell by chance unless she is in already
 		}
 		React(a_target, b);
 	}
@@ -151,6 +154,30 @@ namespace delirium
 			return 1.0f;
 		}
 		return std::clamp(std::pow(a_damage / damageRef_, damageExp_), damageMin_, damageMax_);
+	}
+
+	float Engine::ResistFactor(RE::Actor* a_target, int a_element) const
+	{
+		// what she is made of: her resistances, the way the engine itself applies them to a spell's damage
+		// (ActorMagicTarget::CheckResistance, AE 1.7.104 0x1406D4E30, vtable VTABLE_Actor[4] slot 0x0A:
+		// (1 - ResistMagic/100) x (1 - the effect's own resistance/100); a value of 100 or more is immunity, 0.
+		// Only the player's is capped, at GMST fPlayerMaxResistance - 85 vanilla). An effect that names no
+		// element (kMagic) meets her ResistMagic alone, as there. An arrow or a blow carries no element: 1.
+		// Read at the hit, never cached: it moves with her effects (a potion, a curse, a cloak)
+		if (!resists_ || !a_target || a_element < kFrost) {
+			return 1.0f;
+		}
+		auto* av = a_target->AsActorValueOwner();
+		if (!av) {
+			return 1.0f;
+		}
+		const RE::ActorValue var = a_element == kFire ? RE::ActorValue::kResistFire : a_element == kFrost ? RE::ActorValue::kResistFrost :
+		                               a_element == kShock ? RE::ActorValue::kResistShock : RE::ActorValue::kResistMagic;
+		const float magic = std::clamp(av->GetActorValue(RE::ActorValue::kResistMagic) / 100.0f, 0.0f, 1.0f);
+		// kMagic names no element of its own: her ResistMagic above is the whole of it, as in the engine
+		const float elem = var == RE::ActorValue::kResistMagic ? 0.0f : std::clamp(av->GetActorValue(var) / 100.0f, 0.0f, 1.0f);
+		// immune still takes the floor: the missile itself lands on her, whatever it is made of
+		return std::max((1.0f - magic) * (1.0f - elem), resistFloor_);
 	}
 
 	void Engine::OnHitData(RE::Actor* a_target, const RE::HitData& a_hit, bool a_after, bool a_killed)
@@ -261,10 +288,37 @@ namespace delirium
 		const float damage = std::clamp(a_spellDamage > 0.0f ? a_spellDamage : ex.damage > 0.0f ? ex.damage : a_base->data.damage, 0.0f, 1000.0f);
 		const float closeness = std::clamp(1.0f - dist / radius, 0.0f, 1.0f);
 		const float share = blastFar_ + (1.0f - blastFar_) * closeness;
-		const float scale = DamageScale(a_target, damage) * share;
+		// its element: the explosion's enchantment (Fireball's fire damage), by the resistance it goes against
+		int element = -1;
+		if (auto* ench = a_base->formEnchanting) {
+			for (auto* e : ench->effects) {
+				const auto* mgef = e ? e->baseEffect : nullptr;
+				if (!mgef) {
+					continue;
+				}
+				const auto rv = mgef->data.resistVariable;
+				if (rv == RE::ActorValue::kResistFire) {
+					element = kFire;
+				} else if (rv == RE::ActorValue::kResistShock) {
+					element = kShock;
+				} else if (rv == RE::ActorValue::kResistFrost) {
+					element = kFrost;
+				}
+				if (element >= 0) {
+					break;
+				}
+			}
+		}
+		if (element < 0 && a_spellElement >= 0 && a_spellElement <= kShock) {
+			element = a_spellElement;
+		}
+		// what she is made of: her resistance to its element scales the push and the throw (ResistFactor)
+		const float resist = ResistFactor(a_target, element);
+		const float scale = DamageScale(a_target, damage) * share * resist;
 		Blow b;
 		b.what = "blast";
 		b.type = kBlowBlast;
+		b.element = element;
 		b.by = by;
 		b.at = c;
 		b.dir = dir;
@@ -276,31 +330,8 @@ namespace delirium
 		if (v >= flyMin_) {
 			b.fly = { d.x * v, d.y * v, v * flyUp_ };
 		}
-		// its element: the explosion's enchantment (Fireball's fire damage), by the resistance it goes against
-		if (auto* ench = a_base->formEnchanting) {
-			for (auto* e : ench->effects) {
-				const auto* mgef = e ? e->baseEffect : nullptr;
-				if (!mgef) {
-					continue;
-				}
-				const auto rv = mgef->data.resistVariable;
-				if (rv == RE::ActorValue::kResistFire) {
-					b.element = kFire;
-				} else if (rv == RE::ActorValue::kResistShock) {
-					b.element = kShock;
-				} else if (rv == RE::ActorValue::kResistFrost) {
-					b.element = kFrost;
-				}
-				if (b.element >= 0) {
-					break;
-				}
-			}
-		}
-		if (b.element < 0 && a_spellElement >= 0 && a_spellElement <= kShock) {
-			b.element = a_spellElement;
-		}
-		b.note = fmt::format("'{}' {:.0f} damage x{:.2f}, {:.0f} of {:.0f} from its centre (x{:.2f}), force {:.0f}, oomph {:.2f}, thrown {:.1f} m/s",
-			a_base->GetName(), damage, DamageScale(a_target, damage), dist, radius, share, a_base->data.force, b.oomph, v >= flyMin_ ? v : 0.0f);
+		b.note = fmt::format("'{}' {:.0f} damage x{:.2f}, resist x{:.2f}, {:.0f} of {:.0f} from its centre (x{:.2f}), force {:.0f}, oomph {:.2f}, thrown {:.1f} m/s",
+			a_base->GetName(), damage, DamageScale(a_target, damage), resist, dist, radius, share, a_base->data.force, b.oomph, v >= flyMin_ ? v : 0.0f);
 		React(a_target, b);
 	}
 
@@ -414,7 +445,9 @@ namespace delirium
 		b.stagger = true;
 		b.by = by;
 		b.dir = { d.x, d.y, 0.0f };
-		const float scale = hit ? DamageScale(a_target, last.damage) : 1.0f;
+		// her resistance to what staggered her (a spell's or shout's element, else -1: a blow, a shield)
+		const float resist = ResistFactor(a_target, last.element);
+		const float scale = (hit ? DamageScale(a_target, last.damage) : 1.0f) * resist;
 		b.push = staggerPush_ * (staggerMin_ + (1.0f - staggerMin_) * a_magnitude) * scale * Rand(0.9f, 1.1f);
 		// a melee blow that staggers: as hard as the blow (attack, weapon, damage), more for a bigger stagger, along its swing
 		if (hit && last.strike > 0.0f) {
@@ -453,7 +486,7 @@ namespace delirium
 			b.knocks = last.stagger >= kKnockStagger;
 			b.note = fmt::format("{} word{} ({}), stagger {:.2f}{}, ", b.word, b.word > 1 ? "s" : "", from, last.stagger, b.knocks ? " (knocks down)" : "");
 		}
-		b.note += fmt::format("magnitude {:.2f}, {}, {:.0f} damage x{:.2f}, oomph {:.2f}", a_magnitude, why, hit ? last.damage : 0.0f, scale, b.oomph);
+		b.note += fmt::format("magnitude {:.2f}, {}, {:.0f} damage x{:.2f}, resist x{:.2f}, oomph {:.2f}", a_magnitude, why, hit ? last.damage : 0.0f, scale, resist, b.oomph);
 		React(a_target, b);
 	}
 
