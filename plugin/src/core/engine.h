@@ -428,6 +428,8 @@ namespace delirium
 		// one adds over it. Returns the N s applied
 		float AddPush(Active& a, const float* a_at, const V3& a_dir, float a_push, float a_pelvis = 0.0f);
 		float DamageScale(RE::Actor* a_target, float a_damage) const;  // the push's scale for a hit of this much damage
+		// what she is made of: her resistance to a spell's element as a share of its push (immune: the floor, else 0)
+		float ResistFactor(RE::Actor* a_target, int a_element) const;
 		// a melee blow's push (N s, 0 if it isn't one) and its way (unit): by the attack, the weapon's weight and the damage
 		float StrikePush(RE::Actor* a_target, const RE::HitData& a_hit, RE::NiPoint3& a_dir) const;
 		// an explosion caught her (direct hit or near it): pushed away from its centre, by its damage and how near she was
@@ -661,6 +663,8 @@ namespace delirium
 		bool          arrows_{ true };      // [Arrows] bShotReaction
 		float         arrowPush_{ 55.0f };  // [Arrows] fPush: N s at the hit point
 		bool          spells_{ true };      // [Spells] bShotReaction
+		bool          resists_{ true };       // [Spells] bResist: her resistances scale a spell's push and its chance to start
+		float         resistFloor_{ 0.25f };  // [Spells] fResistFloor: the share of the push even a fully resistant NPC takes
 		float         burnTime_{ 2.5f };    // [Spells] fBurnTime, s
 		float         shockTime_{ 2.0f };   // [Spells] fShockTime, s
 		bool          staggers_{ true };      // [Stagger] bReplace: Skyrim's staggers are played by Delirium
