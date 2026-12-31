@@ -140,6 +140,48 @@ namespace delirium
 		}
 
 		std::atomic<bool> g_synced{ false };  // FrameSync ran since the last Present: it published this frame's poses
+
+		void ClearShownLocked(ShownPose& p, bool a_log)
+		{
+			std::erase(g_shown, &p);
+			if (p.skins.empty()) {
+				return;
+			}
+			// the skins are kept alive by p.skins; their bones may be gone with her 3D (only their addresses are used)
+			for (auto& skin : p.skins) {
+				if (!skin->skinData || !skin->bones || !skin->boneWorldTransforms) {
+					continue;
+				}
+				EnterCriticalSection(SkinLock(skin.get()));
+				for (std::uint32_t i = 0; i < skin->skinData->bones; ++i) {
+					auto* b = skin->bones[i];
+					if (const auto it = b ? p.bones.find(b) : p.bones.end(); it != p.bones.end() && skin->boneWorldTransforms[i] == &it->second.drawn) {
+						skin->boneWorldTransforms[i] = &b->world;
+					}
+				}
+				LeaveCriticalSection(SkinLock(skin.get()));
+			}
+			if (a_log) {
+				// trace: poses drawn, and held back a frame (a skin mid-build at Present)
+				logger::info("shown: {} poses drawn, {} held a frame", p.published, p.held);
+			}
+			p.skins.clear();
+			p.follow.clear();
+			Retire(std::move(p.bones));
+			p.bones.clear();
+			p.lastNodeCount = 0;
+			p.scanTick = 0;
+			p.published = p.held = 0;
+			p.heldLast = false;
+			p.haveComWorld = p.haveTopWorld = false;
+			p.writing.store(false, std::memory_order_release);
+		}
+	}
+
+	ShownPose::~ShownPose()
+	{
+		std::scoped_lock l(g_showLock);
+		ClearShownLocked(*this, false);
 	}
 
 	void PublishShown()
@@ -153,6 +195,7 @@ namespace delirium
 
 	void FrameSync()
 	{
+		Engine::Get().SweepStale();
 		std::scoped_lock l(g_showLock);
 		for (auto* p : g_shown) {
 			PhysicsIn(*p);
@@ -332,37 +375,7 @@ namespace delirium
 
 	void Engine::Unshow(Active& a)
 	{
-		auto&            p = a.shown;
 		std::scoped_lock l(g_showLock);
-		std::erase(g_shown, &p);
-		if (p.skins.empty()) {
-			return;
-		}
-		// the skins are kept alive by p.skins; their bones may be gone with her 3D (only their addresses are used)
-		for (auto& skin : p.skins) {
-			if (!skin->skinData || !skin->bones || !skin->boneWorldTransforms) {
-				continue;
-			}
-			EnterCriticalSection(SkinLock(skin.get()));
-			for (std::uint32_t i = 0; i < skin->skinData->bones; ++i) {
-				auto* b = skin->bones[i];
-				if (const auto it = b ? p.bones.find(b) : p.bones.end(); it != p.bones.end() && skin->boneWorldTransforms[i] == &it->second.drawn) {
-					skin->boneWorldTransforms[i] = &b->world;
-				}
-			}
-			LeaveCriticalSection(SkinLock(skin.get()));
-		}
-		// trace: poses drawn, and held back a frame (a skin mid-build at Present)
-		logger::info("shown: {} poses drawn, {} held a frame", p.published, p.held);
-		p.skins.clear();
-		p.follow.clear();
-		Retire(std::move(p.bones));
-		p.bones.clear();
-		p.lastNodeCount = 0;
-		p.scanTick = 0;
-		p.published = p.held = 0;
-		p.heldLast = false;
-		p.haveComWorld = p.haveTopWorld = false;
-		p.writing.store(false, std::memory_order_release);
+		ClearShownLocked(a.shown, true);
 	}
 }

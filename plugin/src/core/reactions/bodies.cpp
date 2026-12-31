@@ -55,7 +55,7 @@ namespace delirium
 		// on her feet in Skyrim's eyes: her bodies belong in the world, and a body can strike her
 		bool Stands(RE::Actor* a)
 		{
-			return !a->IsPlayerRef() && !a->IsDead() && !a->IsDisabled() && a->Get3D(false) && !a->IsInRagdollState() &&
+			return !Engine::Get().Excluded(a) && !a->IsDead() && !a->IsDisabled() && a->Get3D(false) && !a->IsInRagdollState() &&
 			       a->AsActorState()->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal;
 		}
 	}
@@ -164,7 +164,7 @@ namespace delirium
 
 	void Engine::Meet(RE::Actor* a_actor)
 	{
-		auto act = a_actor->IsPlayerRef() ? nullptr : FindActive(a_actor);
+		auto act = Excluded(a_actor) ? nullptr : FindActive(a_actor);
 		bool upright = false;
 		if (act) {
 			std::scoped_lock al(act->mtx);
@@ -201,7 +201,11 @@ namespace delirium
 				if (world::ClaimDetach(h)) {
 					g_tasks->AddTask([h]() {
 						if (const auto a = h.get()) {
-							world::Detach(a.get());
+							if (!a->IsDead() && !a->IsInRagdollState()) {
+								world::Remove(a.get());
+							} else {
+								world::Detach(a.get());
+							}
 						}
 					});
 				}

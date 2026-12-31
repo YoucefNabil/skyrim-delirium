@@ -182,6 +182,7 @@ namespace delirium
 				const V3    fall = side < 0.5f ? V3{} : Scl(Left(a.agent), side < 0.75f ? 1.0f : -1.0f);
 				const float fd[3]{ fall.x, fall.y, 0.0f };
 				StopAll(a.agent, a.world);
+				a.burnUntil = a.shockUntil = a.chillUntil = -1.0f;
 				dl.nm_msg_begin(a.agent, "kneel");
 				dl.nm_msg_set_bool(a.agent, "start", 1);
 				dl.nm_msg_set_float(a.agent, "holdTime", hold);
@@ -266,6 +267,7 @@ namespace delirium
 					}
 					const float stiff = Rand(7.0f, 9.0f), speed = Rand(0.5f, 0.7f);
 					StopAll(a.agent, a.world);
+					a.burnUntil = a.shockUntil = a.chillUntil = -1.0f;
 					Crawl(a.agent, a.world, Add(pelvis, Scl(h, 3.0f)), stiff, speed);
 					f.away = h;
 					f.step = 4;

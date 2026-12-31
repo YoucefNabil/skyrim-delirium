@@ -83,6 +83,10 @@ namespace delirium
 			B("Ragdoll", "bMatchContact", matchContact_, true, Advanced, P, "Delirium's grip and bounce", "And grip the ground and bounce as Delirium's parts do"),
 			B("Ragdoll", "bTurnAboutJoint", aboutJoint_, true, Advanced, kHidden, "Turn about the joint", "Dev: a muscle turns the limb about its joint"),
 
+			// [Followers]
+			B("Followers", "bReact", followers_, false, Reactions, P, "Followers",
+				"Followers (player teammates) react in Delirium like other NPCs. Off (default): left to Skyrim, like the player"),
+
 			// [Creatures]
 			B("Creatures", "bDraugr", draugr_, true, Reactions, P, "Draugr", "Draugr react as people do (their body is fitted to their own bones). Off: Skyrim's own reactions"),
 			B("Creatures", "bSkeletons", skeletons_, false, Reactions, P, "Skeletons (very experimental)", "Very experimental. Skeletons react as people do (fitted to their own bones). Off: Skyrim's own reactions"),

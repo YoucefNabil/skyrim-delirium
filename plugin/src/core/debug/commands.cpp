@@ -371,6 +371,10 @@ namespace delirium
 			logger::info("push key: no living NPC under the crosshair (or selected in the console)");
 			return;
 		}
+		if (Excluded(target)) {
+			logger::info("push key: skipped {:08X} (follower)", target->GetFormID());
+			return;
+		}
 		if (auto act = FindActive(target)) {
 			std::scoped_lock al(act->mtx);
 			if (!act->released) {

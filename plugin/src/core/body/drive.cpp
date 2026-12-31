@@ -90,6 +90,9 @@ namespace delirium
 
 	float Engine::LeadShare(const Active& a) const
 	{
+		if (a.IsPinned()) {
+			return 1.0f;
+		}
 		if (!a.IsRagdolled() || a.takeover) {
 			return a.IsRagdolled() ? 0.0f : 1.0f;
 		}

@@ -66,6 +66,7 @@ namespace delirium
 		RE::NiTransform                                comWorld{}, topWorld{};  // COM and 3D root as b.next was captured under
 		bool                                           haveComWorld{}, haveTopWorld{};
 		std::atomic<bool>                              writing{ false };  // worker thread is mid-RefreshBones/WriteBones (PhysicsIn skips)
+		~ShownPose();
 	};
 
 	class Engine
@@ -121,9 +122,11 @@ namespace delirium
 		void NoKillMoves();  // [Deaths]: Skyrim's killmoves and kill cams off (Delirium plays the death)
 		void AfterAnimation(RE::Actor* a_actor, float a_delta);  // after Skyrim's animation update: steps the physics
 		void AfterPose(RE::Actor* a_actor, bool a_postPhysics);
+		void SweepStale();                                      // main thread (FrameSync): release vanished/disabled/deleted actors
 		void DriveRagdoll(RE::Actor* a_actor, RE::hkbRagdollDriver* a_driver, float a_dt, bool a_after);  // around Skyrim's ragdoll drive
 		static bool Busy();                                     // any body active (cheap, no lock)
 		static bool Tracing() { return g_trace_.load(std::memory_order_relaxed); }
+		bool Excluded(RE::Actor* a_actor) const;                // player, or a follower when [Followers] bReact is off
 		bool KeepsDown(RE::Actor* a_actor);                     // Delirium still moves this fallen body: no get-up yet
 		void AfterRootMove(RE::Actor* a_actor);                 // Skyrim just put the 3D root on the actor: our bones stay put
 		// what hit her: an arrow or bolt, or a destruction spell's projectile by its element
@@ -176,6 +179,7 @@ namespace delirium
 
 		struct Active
 		{
+			~Active();
 			mutable std::recursive_mutex       mtx;  // Tier 2 per-actor lock: parallel stepping across NPCs
 			RE::FormID                         formId{};
 			std::atomic<bool>                  released{ false };
@@ -320,8 +324,11 @@ namespace delirium
 					phase = Phase::Upright;
 				} else if (!calibrated) {
 					phase = Phase::Knocking;
+				} else if (takeover) {
+					phase = Phase::Ragdoll;
 				} else {
-					phase = (takeover || age - ragdollAge >= 0.15f) ? Phase::Ragdoll : Phase::LeadIn;
+					ragdollAge = age;
+					phase = Phase::LeadIn;
 				}
 			}
 			float                              pinAt{};     // age: pinned since
@@ -529,6 +536,7 @@ namespace delirium
 		void        StopEnv(Active& a, bool a_keepWater = true);
 		void Fly(Active& a, RE::Actor* a_actor, const Blow& b);  // thrown: arms windmill / legs pedal or tucked in a roll, then a catch
 		bool Eligible(RE::Actor* a_target, const char* a_what, bool a_quiet) const;  // a person Delirium can take
+		bool Ignored(RE::Actor* a_actor) const;  // another mod holds her: an active magic effect with keyword DeliriumIgnore
 		bool Creature(RE::Actor* a_actor) const;  // a draugr, skeleton or falmer whose kind [Creatures] turns on
 		void PersonOffsets(Active& a) const;      // body/fit.cpp: a person's joint offsets and masses: the rig's, at her scale
 		NmBuild* FitCreature(Active& a, RE::Actor* a_actor) const;  // body/fit.cpp: the body rebuilt on her own bones, its offsets in a
@@ -652,6 +660,7 @@ namespace delirium
 		std::mutex                            dumpLock_;
 		std::unordered_set<std::string>       ragdollDumps_;  // limit sets already written by DumpRagdoll (under dumpLock_)
 		bool          aboutJoint_{ true };   // [Ragdoll] bTurnAboutJoint: a muscle turns the limb about its joint (the spin and the swing that goes with it)
+		bool          followers_{ false };   // [Followers] bReact: followers (player teammates) react in Delirium
 		bool          draugr_{ true }, skeletons_{ false }, falmer_{ false };  // [Creatures] bDraugr / bSkeletons / bFalmer: these creatures too (a person's bones)
 		// Skyrim's joints' own friction, by joint data (it may be shared between ragdolls): the original and how many hold it
 		std::mutex                                                        easedLock_;

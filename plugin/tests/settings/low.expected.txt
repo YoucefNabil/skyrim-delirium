@@ -24,6 +24,7 @@ Ragdoll.fJointFriction = 0
 Ragdoll.bMatchMass = false
 Ragdoll.bMatchContact = false
 Ragdoll.bTurnAboutJoint = false
+Followers.bReact = false
 Creatures.bDraugr = true
 Creatures.bSkeletons = false
 Creatures.bFalmer = false

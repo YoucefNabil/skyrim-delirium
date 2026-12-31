@@ -8,7 +8,7 @@ namespace delirium
 {
 	void Engine::WatchFall(RE::Actor* a_actor)
 	{
-		if (a_actor->IsPlayerRef() || a_actor->IsInRagdollState() || a_actor->IsDead()) {
+		if (Excluded(a_actor) || a_actor->IsInRagdollState() || a_actor->IsDead()) {
 			return;
 		}
 		auto* cc = a_actor->GetCharController();

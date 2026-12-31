@@ -195,8 +195,8 @@ namespace delirium
 			staggers_, staggerPush_, staggerMin_ * 100.0f, damageMin_, damageMax_, damageRef_, damageExp_);
 		logger::info("spells: shot reaction {}, burn {:.1f} s, shock {:.1f} s", spells_, burnTime_, shockTime_);
 		logger::info("arrows: shot reaction {}, push {:.0f} N s, wounded below {:.0f}% health", arrows_, arrowPush_, wounded_ * 100.0f);
-		logger::info("settings: GTA IV file '{}', character '{}', push key {:#x}, release key {:#x}, push {} N s, follow animation {}, take over Skyrim's ragdolls {}",
-			fredPath_, buildPath_, pushKey_, releaseKey_, push_, followAnimation_, takeOver_);
+		logger::info("settings: GTA IV file '{}', character '{}', push key {:#x}, release key {:#x}, push {} N s, follow animation {}, take over Skyrim's ragdolls {}, followers {}",
+			fredPath_, buildPath_, pushKey_, releaseKey_, push_, followAnimation_, takeOver_, followers_);
 	}
 
 	std::span<const std::pair<const char*, const char*>> Engine::BuiltInRows()

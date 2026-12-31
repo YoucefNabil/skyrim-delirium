@@ -194,7 +194,7 @@ namespace delirium
 
 	bool Engine::OnKill(RE::Actor* a_actor, RE::Actor* a_attacker, float a_damage, bool a_sendEvent, bool)
 	{
-		if (!a_actor || a_actor == t_ourKill || !ready_ || a_actor->IsPlayerRef()) {
+		if (!a_actor || a_actor == t_ourKill || !ready_ || Excluded(a_actor)) {
 			return false;
 		}
 		return DieOnFeet(a_actor, a_attacker, a_damage, a_sendEvent);  // kills outside lock_
@@ -325,6 +325,7 @@ namespace delirium
 		if (dl.nm_agent_task_shot(a.agent, a.world, hit.melee ? "MELEE" : nullptr, hit.part, hit.hp, d, row ? row->Value("shot", kHeldHealth) : kHeldHealth) < 0) {
 			logger::error("  shot task: {}", LastError());
 		} else {
+			a.burnUntil = a.shockUntil = a.chillUntil = -1.0f;
 			if (hit.strikePush > 0.0f) {
 				const float want = (row ? row->Value("push", 1.0f) : 1.0f) * std::min(hit.strikePush, meleeMaxPush_);
 				AddPush(a, hit.hp, { d[0], d[1], d[2] }, want, pelvisShare_);

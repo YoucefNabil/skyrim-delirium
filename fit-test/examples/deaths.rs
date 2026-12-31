@@ -69,6 +69,20 @@ unsafe fn run(build: *const NmBuild, style: &str) {
         let mut crawl = 0; // 0 not yet, 1 crawling, 2 slower, 3 done
         let mut crawl_from = [0.0f32; 3];
         let mut crawl_at = 0;
+        let mut prev_shin = [[0.0f32; 3]; 2];
+        let mut knee_path = 0.0f32;
+        let mut knee_hold_start = [0.0f32; 2];
+        let mut knee_min_z = f32::INFINITY;
+        let mut knee_max_z = 0.0f32;
+        let mut pelv_hold_min_z = f32::INFINITY;
+        let mut pelv_hold_max_z = 0.0f32;
+        let mut crawl_prev_p = [0.0f32; 3];
+        let mut crawl_spd_min = f32::INFINITY;
+        let mut crawl_spd_max = 0.0f32;
+        let mut crawl_pz_sum = 0.0f32;
+        let mut crawl_cz_sum = 0.0f32;
+        let mut crawl_hz_min = f32::INFINITY;
+        let mut crawl_frames = 0u32;
         for f in 0..(60 * 12) {
             let t = (f - hit) as f32 * DT;
             if f == hit {
@@ -96,11 +110,51 @@ unsafe fn run(build: *const NmBuild, style: &str) {
             if style.starts_with("knees") && f == hit + 30 {
                 send(g, w, "stopAllBehaviours", &[], &[], &[]);
                 let fall = if style == "kneesL" { [1.0f32, 0.0, 0.0] } else { [0.0f32; 3] };
-                send(g, w, "kneel", &[("holdTime", 2.0), ("sit", 0.3), ("slump", 0.4)], &[("start", true)], &[("fallDirection", fall)]);
-                println!("  {t:5.2} s kneel");
+                let sit = if style == "knees0" { 0.0 } else { 0.3 };
+                send(g, w, "kneel", &[("holdTime", 2.0), ("sit", sit), ("slump", 0.4)], &[("start", true)], &[("fallDirection", fall)]);
+                println!("  {t:5.2} s kneel (sit={sit})");
             }
             nm_agent_step(g, w, DT);
             let (pz, hz) = (pos(g, 0)[2], pos(g, HEAD)[2]);
+            if style.starts_with("knees") && f >= hit + 90 && f <= hit + 180 {
+                let s = [pos(g, 2), pos(g, 5)];
+                let mid = [(s[0][0] + s[1][0]) * 0.5, (s[0][1] + s[1][1]) * 0.5];
+                if f == hit + 90 {
+                    prev_shin = s;
+                    knee_hold_start = mid;
+                } else {
+                    for k in 0..2 {
+                        knee_path += 0.5 * ((s[k][0] - prev_shin[k][0]).powi(2) + (s[k][1] - prev_shin[k][1]).powi(2)).sqrt();
+                    }
+                    prev_shin = s;
+                }
+                let sz = (s[0][2] + s[1][2]) * 0.5;
+                knee_min_z = knee_min_z.min(sz);
+                knee_max_z = knee_max_z.max(sz);
+                pelv_hold_min_z = pelv_hold_min_z.min(pz);
+                pelv_hold_max_z = pelv_hold_max_z.max(pz);
+                if f == hit + 180 {
+                    let drift = ((mid[0] - knee_hold_start[0]).powi(2) + (mid[1] - knee_hold_start[1]).powi(2)).sqrt();
+                    println!("  kneel settled hold (1.5 s): shinZ {knee_min_z:.3}..{knee_max_z:.3} m, pelvisZ {pelv_hold_min_z:.3}..{pelv_hold_max_z:.3} m, knee slip path {knee_path:.3} m (net {drift:.3} m)");
+                }
+            }
+            if crawl == 1 || crawl == 2 {
+                let pp = pos(g, 0);
+                let cz = pos(g, CHEST)[2];
+                let hl = pos(g, 16)[2].min(pos(g, 20)[2]);
+                if crawl_frames > 0 {
+                    let spd = ((pp[0] - crawl_prev_p[0]).powi(2) + (pp[1] - crawl_prev_p[1]).powi(2)).sqrt() / DT;
+                    if f >= crawl_at + 30 {
+                        crawl_spd_min = crawl_spd_min.min(spd);
+                        crawl_spd_max = crawl_spd_max.max(spd);
+                    }
+                }
+                crawl_prev_p = pp;
+                crawl_pz_sum += pp[2];
+                crawl_cz_sum += cz;
+                crawl_hz_min = crawl_hz_min.min(hl);
+                crawl_frames += 1;
+            }
             if down_at.is_none() && f > hit && hz < 0.6 {
                 down_at = Some(f);
                 println!("  {t:5.2} s DOWN, {}", lying(g).0);
@@ -128,7 +182,10 @@ unsafe fn run(build: *const NmBuild, style: &str) {
                 send(g, w, "bodyRelax", &[("relaxation", 90.0)], &[("start", true)], &[]);
                 crawl = 3;
                 let pp = pos(g, 0);
-                println!("  {t:5.2} s crawl over: crawled {:.2} m", ((pp[0] - crawl_from[0]).powi(2) + (pp[1] - crawl_from[1]).powi(2)).sqrt());
+                let dist = ((pp[0] - crawl_from[0]).powi(2) + (pp[1] - crawl_from[1]).powi(2)).sqrt();
+                let n = crawl_frames.max(1) as f32;
+                println!("  {t:5.2} s crawl over: crawled {dist:.2} m, avg pelvisZ {:.3} m, avg chestZ {:.3} m, min handZ {crawl_hz_min:.3} m, spd {crawl_spd_min:.2}..{crawl_spd_max:.2} m/s",
+                    crawl_pz_sum / n, crawl_cz_sum / n);
             }
             if f >= hit && (f - hit) % 30 == 0 && t <= 5.0 {
                 let p = pos(g, 0);

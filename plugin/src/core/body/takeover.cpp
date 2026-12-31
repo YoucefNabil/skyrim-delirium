@@ -81,9 +81,41 @@ namespace delirium
 		return true;
 	}
 
+	Engine::Active::~Active()
+	{
+		if (agent) {
+			logger::warn("{:08X}: Active destroyed without ReleaseActive; cleaning up agent", formId);
+			dl.nm_agent_destroy(agent);
+			agent = nullptr;
+		}
+	}
+
 	std::shared_ptr<Engine::Active> Engine::Activate(RE::Actor* a_actor, std::unique_lock<std::recursive_mutex>& a_actorLock, bool a_takeover, bool a_death,
 		bool a_canEvict)
 	{
+		if (Excluded(a_actor)) {
+			return nullptr;
+		}
+		const RE::FormID id = a_actor->GetFormID();
+		if (id == 0) {
+			return nullptr;
+		}
+		// Release any stale entry for the same FormID (e.g. a despawned/deleted summoned ghost whose dynamic FFxxxxxx
+		// FormID was reused or whose ActorHandle expired) before overwriting activeById_[id], so ~Active() never drops
+		// an unreleased entry while its ShownPose is still registered in g_shown.
+		{
+			std::shared_ptr<Active> stale;
+			{
+				std::shared_lock rl(activeMapLock_);
+				if (const auto it = activeById_.find(id); it != activeById_.end()) {
+					stale = it->second;
+				}
+			}
+			if (stale) {
+				std::scoped_lock sl(stale->mtx);
+				ReleaseActive(*stale, "replaced");
+			}
+		}
 		if (AtActiveCap()) {
 			if (!a_canEvict || !EvictOne(a_actor)) {
 				return nullptr;
@@ -546,11 +578,40 @@ namespace delirium
 		a.worldPatch.reset();
 	}
 
+	void Engine::SweepStale()
+	{
+		// Main thread (called from FrameSync before g_showLock): release actors that vanished, were disabled, or lost
+		// their 3D (e.g. despawned summoned ghosts) since Skyrim stops calling AfterAnimation on them.
+		static std::chrono::steady_clock::time_point lastSweep{};
+		const auto                                   now = std::chrono::steady_clock::now();
+		if (now - lastSweep < std::chrono::milliseconds(500)) {
+			return;
+		}
+		lastSweep = now;
+		for (auto& act : SnapshotActive()) {
+			std::unique_lock al(act->mtx, std::try_to_lock);
+			if (!al || act->released) {
+				continue;
+			}
+			const auto p = act->actor.get();
+			if (!p) {
+				ReleaseActive(*act, "actor deleted");
+			} else if (p->IsDisabled() || !p->Get3D(false)) {
+				ReleaseActive(*act, "actor gone");
+			} else if (p->Get3D(false) != act->root.get()) {
+				ReleaseActive(*act, "her 3D was replaced");
+			}
+		}
+	}
+
 	// Every NPC's animation update comes through here, so any way into Skyrim's ragdoll is seen the frame it starts:
 	// Fus Ro Dah, PushActorAway, explosions, other mods. Delirium takes the body from the pose on screen, with the
 	// velocities Skyrim's push gave the ragdoll bodies (InheritVelocity), and keeps it until Skyrim's get-up, like F7.
 	void Engine::TryTakeOver(RE::Actor* a_actor, bool a_dead)
 	{
+		if (Excluded(a_actor)) {
+			return;
+		}
 		const RE::FormID id = a_actor->GetFormID();
 		if (FindActive(a_actor) || IsSkipped(id)) {
 			return;
@@ -598,6 +659,9 @@ namespace delirium
 		}
 		if (a_actor->AsActorValueOwner()->GetActorValue(RE::ActorValue::kParalysis) > 0.0f) {
 			return skip("paralysed (Skyrim holds the body stiff)");
+		}
+		if (Ignored(a_actor)) {
+			return skip("DeliriumIgnore (another mod holds her)");
 		}
 		// the lead-in comes before Skyrim's push: taken over then, the push would hit puppet bodies (no mass) and do
 		// nothing. Skyrim's ragdoll runs it; Delirium starts once the push is on the bodies.

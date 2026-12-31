@@ -114,7 +114,7 @@ namespace delirium
 				~TraceAfter() { e->Trace(a, act, "root move"); }
 			} traceAfter{ this, a, a_actor };
 			ClearJointFixOffset(a.ref[0], a.com);  // again: it can run between the pose copy and here
-			if (!a.IsTorqueMode() && a.IsRagdolled() && a.haveCom) {
+			if (a.phase == Active::Phase::LeadIn && a.haveCom) {
 				// lead-in: ours moved toward Skyrim's COM, straight from its body (bone = body * (mapR, mapT)^-1)
 				for (const auto& b : a.sky.bodies) {
 					if (b.node != a.com) {
@@ -272,7 +272,9 @@ namespace delirium
 		Meet(a_actor);
 		if (takeOver_ && ready_ && !a_actor->IsPlayerRef()) {
 			if (a_actor->IsInRagdollState()) {
-				TryTakeOver(a_actor, a_actor->IsDead());
+				if (!Excluded(a_actor)) {
+					TryTakeOver(a_actor, a_actor->IsDead());
+				}
 			} else if (g_skip.load(std::memory_order_relaxed) != 0) {
 				ForgetSkip(a_actor);
 			}
@@ -313,7 +315,15 @@ namespace delirium
 					a.EnterKnocking();  // Skyrim's death ragdoll comes on by itself: no knock of ours
 				}
 				a.ground.Stop();
-				a.burnUntil = a.shockUntil = a.chillUntil = -1.0f;
+				if (a.burnUntil >= 0.0f) {
+					StopBurn(a);
+				}
+				if (a.shockUntil >= 0.0f) {
+					StopShock(a);
+				}
+				if (a.chillUntil >= 0.0f) {
+					StopChill(a);
+				}
 				a.blend = 1.0f;
 				a.blendingOut = false;
 				a.deadBlend.Stop();

@@ -4,6 +4,7 @@
 #include <RE/H/hkbBlendingTransitionEffect.h>
 #include <RE/H/hkbClipGenerator.h>
 #include <RE/H/hkbGeneratorOutput.h>
+#include <limits>
 
 namespace delirium
 {
@@ -287,7 +288,7 @@ namespace delirium
 					return RE::BSEventNotifyControl::kContinue;
 				}
 				auto* target = a_event->target->As<RE::Actor>();
-				if (!target || target->IsPlayerRef()) {
+				if (Engine::Get().Excluded(target)) {
 					return RE::BSEventNotifyControl::kContinue;
 				}
 				auto* src = RE::TESForm::LookupByID(a_event->source);
@@ -636,14 +637,67 @@ namespace delirium
 			bool                                  inGetUp{ false };
 			bool                                  hasSnap{ false };
 			bool                                  syncedFrame0{ false };
+			bool                                  forcedFullRate{ false };
+			std::uint8_t                          savedUnk248{ 0 };
+			RE::ActorHandle                       actorHandle{};
 			Qs                                    prevWFM{};
 			Qs                                    startRootWorld{};
+			Qs                                    frame0Start0{};
 			std::vector<Qs>                       startPose;
 		};
 
 		std::mutex                                                                      g_getUpLock;
 		std::unordered_map<const RE::hkbCharacter*, GetUpBlend>                         g_getUpBlends;
 		std::unordered_map<const RE::hkbCharacter*, std::vector<RE::hkbClipGenerator*>> g_getUpClips;
+
+		float WrapHeading(float a_yaw)
+		{
+			constexpr float kTwoPi = 6.28318530718f;
+			while (a_yaw < 0.0f) {
+				a_yaw += kTwoPi;
+			}
+			while (a_yaw >= kTwoPi) {
+				a_yaw -= kTwoPi;
+			}
+			return a_yaw;
+		}
+
+		// Force full-rate every-frame animation generation on this BShkbAnimationGraph during get-up.
+		// Beyond 400 units (~5.7 m), BShkbAnimationGraph::Update (sub_140BB2370) distance-throttles Generate to
+		// 0.08-0.25 s intervals and interpolates generatorOutputs[1]->[0]. If Frame 1 of get-up (when UpdateActor3DPosition
+		// flips the root from tilted ragdoll ~89 deg to upright 0 deg) lands on a throttled frame, PoseToNodes does not
+		// write start0 for up to 150 ms and the tilted local ragdoll pose snaps upright into the air. Setting unk248=1
+		// (matching LABEL_32 in sub_140BB2370) disables distance throttling and stale-buffer interpolation until restored.
+		void ForceFullRate(RE::BShkbAnimationGraph* a_graph, RE::Actor* a_actor, GetUpBlend& a_b)
+		{
+			if (!a_graph) {
+				return;
+			}
+			if (!a_b.forcedFullRate) {
+				a_b.savedUnk248 = a_graph->unk248;
+				a_b.forcedFullRate = true;
+			}
+			if (a_actor) {
+				a_b.actorHandle = a_actor->GetHandle();
+			}
+			a_graph->unk248 = 1;
+			a_graph->interpolationTimeOffsets[0] = 0.0f;
+			a_graph->interpolationTimeOffsets[1] = -std::numeric_limits<float>::max();
+		}
+
+		void RestoreFullRateByHandle(const RE::ActorHandle& a_handle, std::uint8_t a_saved)
+		{
+			if (auto actor = a_handle.get()) {
+				RE::BSTSmartPointer<RE::BSAnimationGraphManager> mgr;
+				if (actor->GetAnimationGraphManager(mgr) && mgr) {
+					for (const auto& g : mgr->graphs) {
+						if (g) {
+							g->unk248 = a_saved;
+						}
+					}
+				}
+			}
+		}
 
 		// Exact upright worldFromModel that Actor::UpdateActor3DPosition (0x14069EB80) writes once GetUpStartHandler
 		// zeroes bhkCharacterController::pitch/roll (knockState == 6): pos = actor->GetPosition(), rot = RotZ(yaw).
@@ -662,18 +716,6 @@ namespace delirium
 			m.entry[2][1] = 0.0f;
 			m.entry[2][2] = 1.0f;
 			return { { a_pos.x, a_pos.y, a_pos.z }, FromMat(m), { 1.0f, 1.0f, 1.0f } };
-		}
-
-		float WrapHeading(float a_yaw)
-		{
-			constexpr float kTwoPi = 6.28318530718f;
-			while (a_yaw < 0.0f) {
-				a_yaw += kTwoPi;
-			}
-			while (a_yaw >= kTwoPi) {
-				a_yaw -= kTwoPi;
-			}
-			return a_yaw;
 		}
 
 		bool ContainsCI(const char* a_hay, const char* a_needle)
@@ -773,14 +815,34 @@ namespace delirium
 			// Collapse Phase 1 (MatchAndSendGetup) to 1 frame (0.02 s) so the ragdoll never freezes into a flat T-shape.
 			const float origAlarm = a_self->alarmTimeSeconds;
 			a_self->alarmTimeSeconds = std::min(origAlarm, 0.02f);
+			std::vector<std::pair<RE::ActorHandle, std::uint8_t>> expired;
 			{
 				const auto       now = std::chrono::steady_clock::now();
 				std::scoped_lock l(g_getUpLock);
-				std::erase_if(g_getUpBlends, [&](const auto& kv) { return now - kv.second.started > std::chrono::seconds(5); });
-				auto& b = g_getUpBlends[a_ctx.character];
+				for (auto it = g_getUpBlends.begin(); it != g_getUpBlends.end();) {
+					if (now - it->second.started > std::chrono::seconds(5)) {
+						if (it->second.forcedFullRate && it->first != a_ctx.character) {
+							expired.emplace_back(it->second.actorHandle, it->second.savedUnk248);
+						}
+						it = g_getUpBlends.erase(it);
+					} else {
+						++it;
+					}
+				}
+				auto&            b = g_getUpBlends[a_ctx.character];
+				const bool       hadForced = b.forcedFullRate;
+				const auto       prevSaved = b.savedUnk248;
 				b = GetUpBlend{};
 				b.started = now;
+				if (hadForced) {
+					b.forcedFullRate = true;
+					b.savedUnk248 = prevSaved;
+				}
+				ForceFullRate(GraphFromChar(a_ctx.character), actor, b);
 				SnapshotRagdollPose(a_ctx.character, b);
+			}
+			for (const auto& [h, saved] : expired) {
+				RestoreFullRateByHandle(h, saved);
 			}
 			logger::info("{:08X}: get-up timer '{}' (knock {}): alarm {:.2f} -> {:.2f} s (Phase 1 bypassed)", actor->GetFormID(),
 				name ? name : "?", static_cast<int>(ks), origAlarm, a_self->alarmTimeSeconds);
@@ -798,14 +860,26 @@ namespace delirium
 				return;
 			}
 			bool            mute = false;
+			bool            useUprightRoot = false;
+			Qs              uprightStart0{};
 			std::vector<Qs> snapPose;
 			{
 				std::scoped_lock l(g_getUpLock);
-				if (const auto it = g_getUpBlends.find(a_ctx.character); it != g_getUpBlends.end() && !it->second.inGetUp) {
+				if (const auto it = g_getUpBlends.find(a_ctx.character); it != g_getUpBlends.end()) {
 					const auto age = std::chrono::duration<float>(std::chrono::steady_clock::now() - it->second.started).count();
 					if (age < 1.0f) {
 						mute = true;
-						SnapshotRagdollPose(a_ctx.character, it->second);
+						// Keep muting & replacing kPose even after inGetUp becomes true: during any blending transition
+						// from MatchAndSendGetup -> GetUpFromRagdoll, fromGenerator still runs PoweredModifyHook after
+						// GetUpActivateHook has run; letting it pass through unmuted flashes GetUpPoseMatcher's Frame-0
+						// flat T-pose. Only refresh the ragdoll snapshot before inGetUp, and once frame0Start0 is known
+						// use upright-space bone 0 so fromGenerator and toGenerator agree in coordinate space.
+						if (!it->second.inGetUp) {
+							SnapshotRagdollPose(a_ctx.character, it->second);
+						} else if (it->second.syncedFrame0) {
+							useUprightRoot = true;
+							uprightStart0 = it->second.frame0Start0;
+						}
 						snapPose = it->second.startPose;
 					}
 				}
@@ -823,9 +897,8 @@ namespace delirium
 			copy->tau = 0.0f;
 			g_origPoweredModify(copy, a_ctx, a_output);
 
-			// Also replace MatchAndSendGetup's kPose track with the live ragdoll pose so when BShkbAnimationGraph swaps
-			// this buffer into generatorOutputs[1] on the next 30 Hz tick, 60+ FPS interpolation never flashes Frame 0
-			// of GetUpPoseMatcher for a single frame.
+			// Also replace MatchAndSendGetup's kPose track with the live ragdoll pose so neither transition blends nor
+			// buffered poses ever flash Frame 0 of GetUpPoseMatcher for a single frame.
 			if (!snapPose.empty() && a_output.tracks &&
 				a_output.tracks->masterHeader.numTracks > static_cast<std::int32_t>(RE::hkbGeneratorOutput::StandardTracks::kPose)) {
 				const auto& poseHdr = a_output.tracks->trackHeaders[static_cast<std::size_t>(RE::hkbGeneratorOutput::StandardTracks::kPose)];
@@ -835,7 +908,7 @@ namespace delirium
 					auto*             posePtr = reinterpret_cast<RE::hkQsTransform*>(base + poseHdr.dataOffset);
 					const std::size_t n = std::min<std::size_t>(static_cast<std::size_t>(poseHdr.numData), snapPose.size());
 					for (std::size_t i = 0; i < n; ++i) {
-						StoreQs(posePtr[i], snapPose[i]);
+						StoreQs(posePtr[i], (i == 0 && useUprightRoot) ? uprightStart0 : snapPose[i]);
 					}
 				}
 			}
@@ -848,7 +921,7 @@ namespace delirium
 				return;
 			}
 			RE::KNOCK_STATE_ENUM ks{};
-			auto*                actor = KnockedActor(a_ctx, ks, false);
+			auto*                actor = KnockedActor(a_ctx, ks, true);
 			if (!actor) {
 				return;
 			}
@@ -861,8 +934,15 @@ namespace delirium
 				b.started = now;
 				b.inGetUp = true;
 				b.syncedFrame0 = false;
-				// Refresh from character->poseLocal (still holds the final ragdoll pose before Generate runs).
-				snapped = SnapshotRagdollPose(a_ctx.character, b) || b.hasSnap;
+				ForceFullRate(GraphFromChar(a_ctx.character), actor, b);
+				// Refresh from character->poseLocal while the ragdoll is still active (or if we have no snapshot yet);
+				// once knockState has switched to kGetUp/kNormal, preserve the clean ragdoll snapshot from Phase 1.
+				const bool ragdollStillActive = ks == RE::KNOCK_STATE_ENUM::kOut || ks == RE::KNOCK_STATE_ENUM::kQueued ||
+				                                ks == RE::KNOCK_STATE_ENUM::kExplodeLeadIn || ks == RE::KNOCK_STATE_ENUM::kOutLeadIn;
+				if (!b.hasSnap || ragdollStillActive) {
+					SnapshotRagdollPose(a_ctx.character, b);
+				}
+				snapped = b.hasSnap;
 				if (const auto cit = g_getUpClips.find(a_ctx.character); cit != g_getUpClips.end()) {
 					clips = cit->second;
 				}
@@ -896,8 +976,21 @@ namespace delirium
 			}
 			const float t = a_self->timeSinceBegin;
 			if (t >= kGetUpBlendDur) {
-				std::scoped_lock l(g_getUpLock);
-				g_getUpBlends.erase(a_ctx.character);
+				bool         hadForced = false;
+				std::uint8_t saved = 0;
+				{
+					std::scoped_lock l(g_getUpLock);
+					if (const auto it = g_getUpBlends.find(a_ctx.character); it != g_getUpBlends.end()) {
+						hadForced = it->second.forcedFullRate;
+						saved = it->second.savedUnk248;
+						g_getUpBlends.erase(it);
+					}
+				}
+				if (hadForced) {
+					if (auto* graph = GraphFromChar(a_ctx.character)) {
+						graph->unk248 = saved;
+					}
+				}
 				return;
 			}
 			const auto* tracks = a_output.tracks;
@@ -923,7 +1016,15 @@ namespace delirium
 			auto& b = it->second;
 			RE::KNOCK_STATE_ENUM ks{};
 			auto*                actor = KnockedActor(a_ctx, ks, true);
-			Qs                   curWFM = LoadQs(*curWfmPtr);
+			auto*                graph = GraphFromChar(a_ctx.character);
+			if (graph) {
+				if (!b.forcedFullRate) {
+					ForceFullRate(graph, actor, b);
+				} else {
+					graph->unk248 = 1;
+				}
+			}
+			Qs curWFM = LoadQs(*curWfmPtr);
 			// On Frame 0, hkbGetUpModifier::modify (0x140AF5CC0) runs hkaPoseMatchingUtility::computeReferenceFrame to
 			// compute the worldFromModel aligning the get-up clip to the ragdoll's actual lying pose. That transform carries
 			// both the true lying heading (yaw) and a residual pitch/roll tilt + XY shift that UpdateActor3DPosition discards
@@ -968,6 +1069,7 @@ namespace delirium
 			const V3    dw = Sub(curWFM.t, b.prevWFM.t);
 			const float wfmDist = std::sqrt(dw.x * dw.x + dw.y * dw.y + dw.z * dw.z);  // Skyrim game units (~70 per m)
 			const Qs    start0 = (wfmDist < 200.0f) ? MulQs(InvQs(curWFM), b.startRootWorld) : b.startPose[0];
+			b.frame0Start0 = start0;
 
 			const float u = std::clamp(t / kGetUpBlendDur, 0.0f, 1.0f);
 			const float s = u * u * u * (u * (u * 6.0f - 15.0f) + 10.0f);  // C2 quintic smootherstep (0 -> 1)
@@ -985,9 +1087,11 @@ namespace delirium
 			}
 			if (isFrame0) {
 				b.syncedFrame0 = true;
-				// Sync BShkbAnimationGraph's double-buffered sibling output (generatorOutputs[1]) to this exact Frame-0
-				// blended pose + WFM so 60+ FPS interpolation never flashes MatchAndSendGetup's stale pose.
-				if (auto* graph = GraphFromChar(a_ctx.character)) {
+				// Sync BShkbAnimationGraph's sibling output buffer (and reset interpolationTimeOffsets) so no buffered
+				// pose from MatchAndSendGetup can ever be sampled between Frame 0 and Frame 1.
+				if (graph) {
+					graph->interpolationTimeOffsets[0] = 0.0f;
+					graph->interpolationTimeOffsets[1] = -std::numeric_limits<float>::max();
 					for (auto* other : graph->generatorOutputs) {
 						if (!other || other == &a_output || !other->tracks) {
 							continue;
@@ -1036,7 +1140,7 @@ namespace delirium
 				return;
 			}
 			RE::KNOCK_STATE_ENUM ks{};
-			auto*                actor = KnockedActor(a_ctx, ks, false);
+			auto*                actor = KnockedActor(a_ctx, ks, true);
 			if (!actor) {
 				return;
 			}
@@ -1044,12 +1148,28 @@ namespace delirium
 			if (dur <= 0.4f) {
 				return;
 			}
+			bool inGetUp = false;
+			bool tracked = false;
 			{
 				std::scoped_lock l(g_getUpLock);
-				auto&            vec = g_getUpClips[a_ctx.character];
+				const auto       bit = g_getUpBlends.find(a_ctx.character);
+				const bool       hasBlend = bit != g_getUpBlends.end();
+				if (ks == RE::KNOCK_STATE_ENUM::kNormal && !hasBlend) {
+					return;
+				}
+				inGetUp = hasBlend && bit->second.inGetUp;
+				auto& vec = g_getUpClips[a_ctx.character];
 				if (std::ranges::find(vec, a_self) == vec.end()) {
 					vec.push_back(a_self);
 				}
+				tracked = true;
+			}
+			// If hkbGetUpModifier::Activate already ran before its child hkbClipGenerator::Activate, advance the clip
+			// past its static flat T-pose intro here so Frame 0 never starts in the flat pose.
+			if (tracked && inGetUp && dur > 0.6f && a_self->localTime < 0.15f) {
+				const float skip = std::clamp(dur * 0.16f, 0.22f, 0.34f);
+				const float speed = std::max(a_self->playbackSpeed, 0.25f);
+				g_origClipUpdate(a_self, a_ctx, skip / speed);
 			}
 			logger::info("{:08X}: get-up clip '{}' tracked (knock {}, dur {:.2f} s, localTime {:.2f} s)",
 				actor->GetFormID(), name, static_cast<int>(ks), dur, a_self->localTime);
@@ -1140,8 +1260,19 @@ namespace delirium
 			"hkbGetUpModifier::Activate");
 		restore(g_getUpModSlot, reinterpret_cast<std::uintptr_t>(&GetUpModifyHook), reinterpret_cast<std::uintptr_t>(g_origGetUpModify),
 			"hkbGetUpModifier::Modify");
-		std::scoped_lock l(g_getUpLock);
-		g_getUpBlends.clear();
-		g_getUpClips.clear();
+		std::vector<std::pair<RE::ActorHandle, std::uint8_t>> toRestore;
+		{
+			std::scoped_lock l(g_getUpLock);
+			for (const auto& [ch, b] : g_getUpBlends) {
+				if (b.forcedFullRate) {
+					toRestore.emplace_back(b.actorHandle, b.savedUnk248);
+				}
+			}
+			g_getUpBlends.clear();
+			g_getUpClips.clear();
+		}
+		for (const auto& [h, saved] : toRestore) {
+			RestoreFullRateByHandle(h, saved);
+		}
 	}
 }

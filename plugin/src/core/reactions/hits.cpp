@@ -4,11 +4,22 @@
 
 namespace delirium
 {
+	bool Engine::Excluded(RE::Actor* a_actor) const
+	{
+		return !a_actor || a_actor->IsPlayerRef() || (!followers_ && a_actor->IsPlayerTeammate());
+	}
+
 	bool Engine::Eligible(RE::Actor* a_target, const char* a_what, bool a_quiet) const
 	{
 		if (!ready_ || !a_target || a_target->IsPlayerRef() || (a_target->IsDead() && !DeadOnFeet(a_target)) || a_target->IsDisabled() || !a_target->Get3D(false)) {
 			if (!a_quiet) {
 				logger::info("{}: skipped (off, dead, disabled or no 3D)", a_what);
+			}
+			return false;
+		}
+		if (!followers_ && a_target->IsPlayerTeammate()) {
+			if (!a_quiet) {
+				logger::info("{}: skipped {:08X} (follower)", a_what, a_target->GetFormID());
 			}
 			return false;
 		}
@@ -22,7 +33,29 @@ namespace delirium
 			}
 			return false;
 		}
+		if (Ignored(a_target)) {
+			if (!a_quiet) {
+				logger::info("{}: skipped {:08X} (DeliriumIgnore: another mod holds her)", a_what, a_target->GetFormID());
+			}
+			return false;
+		}
 		return true;
+	}
+
+	// Other mods opt an actor out with a magic effect carrying the keyword DeliriumIgnore (Bandit Mercy's surrendered
+	// bandit, held in a pose by animation). No plugin defines it: nothing is ever ignored. Looked up until found.
+	bool Engine::Ignored(RE::Actor* a_actor) const
+	{
+		static RE::BGSKeyword* keyword = nullptr;
+		if (!keyword) {
+			keyword = RE::TESForm::LookupByEditorID<RE::BGSKeyword>("DeliriumIgnore");
+			if (!keyword) {
+				return false;
+			}
+		}
+		auto*          target = a_actor ? a_actor->AsMagicTarget() : nullptr;
+		RE::MagicItem* spell = nullptr;
+		return target && target->HasMagicEffectWithKeyword(keyword, &spell);
 	}
 
 	// by the race's editor ID (mods rename them: TDC_DraugrRace), not its keywords: draugr and skeletons are both
@@ -69,7 +102,7 @@ namespace delirium
 			std::scoped_lock l(lock_);
 			if (auto act = FindActive(a_target)) {
 				std::scoped_lock al(act->mtx);
-				if (!act->released && !act->death) {
+				if (!act->released && !act->death && !act->IsPinned()) {
 					Channel(*act, a_target, a_vel, a_kind);
 				}
 				return;
@@ -155,7 +188,7 @@ namespace delirium
 
 	void Engine::OnHitData(RE::Actor* a_target, const RE::HitData& a_hit, bool a_after, bool a_killed)
 	{
-		if (!ready_ || a_target->IsPlayerRef()) {
+		if (!ready_ || Excluded(a_target)) {
 			return;
 		}
 		if (a_after) {
@@ -358,7 +391,7 @@ namespace delirium
 		if (a_probed) {
 			EndStaggerProbe(a_target, a_started);
 		}
-		if (!ready_ || !staggers_ || !a_started || a_target->IsPlayerRef()) {
+		if (!ready_ || !staggers_ || !a_started || Excluded(a_target)) {
 			return;
 		}
 		// what Skyrim staggered with: after its immunity checks, perks and cap of 1

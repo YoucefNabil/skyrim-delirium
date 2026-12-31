@@ -242,6 +242,24 @@ namespace delirium
 		if (std::ranges::any_of(a_names, [](const std::string& n) { return n.rfind("Collision.", 0) == 0; })) {
 			ClearWorldCache();
 		}
+		if (has("Followers.bReact") && !followers_) {
+			for (auto& act : SnapshotActive()) {
+				std::scoped_lock al(act->mtx);
+				const auto       p = act->actor.get();
+				if (!act->released && p && p->IsPlayerTeammate()) {
+					ReleaseActive(*act, "followers disabled");
+				}
+			}
+			if (world::HasAdded()) {
+				g_tasks->AddTask([]() {
+					for (const auto& h : world::Added()) {
+						if (const auto a = h.get(); a && a->IsPlayerTeammate() && !a->IsDead() && !a->IsInRagdollState()) {
+							world::Remove(a.get());
+						}
+					}
+				});
+			}
+		}
 		if (has("Bodies.bRagdollCollide") && world::Changed()) {
 			g_tasks->AddTask([]() {
 				if (world::Changed()) {

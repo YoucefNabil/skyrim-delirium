@@ -39,6 +39,7 @@ namespace delirium
 		b("Ragdoll.bMatchMass", matchMass_);
 		b("Ragdoll.bMatchContact", matchContact_);
 		b("Ragdoll.bTurnAboutJoint", aboutJoint_);
+		b("Followers.bReact", followers_);
 		b("Creatures.bDraugr", draugr_);
 		b("Creatures.bSkeletons", skeletons_);
 		b("Creatures.bFalmer", falmer_);
